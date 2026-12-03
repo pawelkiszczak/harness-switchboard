@@ -1,0 +1,105 @@
+{
+  "manifestVersion": 2,
+  "id": "harness-switchboard",
+  "name": "Harness Switchboard",
+  "version": "0.1.1",
+  "description": "Route local inference engines (oMLX, Ollama, LM Studio, llama.cpp, vLLM, MLX) into any coding agent harness from Orca's right sidebar.",
+  "author": {
+    "name": "pawelkiszczak",
+    "url": "https://github.com/pawelkiszczak"
+  },
+  "repository": "https://github.com/pawelkiszczak/harness-switchboard",
+  "license": "Apache-2.0",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.jpg",
+    "alt": "Harness Switchboard — Local inference routing for every coding agent in Orca"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "harness-switchboard",
+        "title": "Harness Switchboard",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ],
+    "commands": [
+      {
+        "id": "harness-switchboard.refresh",
+        "title": "Harness Switchboard: Refresh Inference Engines"
+      },
+      {
+        "id": "harness-switchboard.syncAll",
+        "title": "Harness Switchboard: Sync Active Harnesses to Config Files"
+      },
+      {
+        "id": "harness-switchboard.resetAll",
+        "title": "Harness Switchboard: Switch All Harnesses to Cloud / Default"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "harness-switchboard-status",
+        "icon": "plug",
+        "text": "Harness Switchboard",
+        "tooltip": "Local inference routing per agent harness (click to refresh)",
+        "command": "harness-switchboard.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "probeTimeoutMs",
+        "title": "Engine Probe Timeout (ms)",
+        "description": "How long to wait when probing each local inference server for running models.",
+        "type": "integer",
+        "default": 1500,
+        "minimum": 300,
+        "maximum": 10000
+      },
+      {
+        "key": "defaultContextLength",
+        "title": "Default Context Window",
+        "description": "Default context token limit applied to newly configured local harness routes.",
+        "type": "integer",
+        "default": 65536,
+        "minimum": 4096,
+        "maximum": 1048576
+      },
+      {
+        "key": "autoSyncConfigFiles",
+        "title": "Auto-sync hidden config files on change",
+        "description": "Automatically write harness config files (~/.claude/settings.json, ~/.codex/config.toml, etc.) whenever you update a global harness route. Backups are created automatically.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
