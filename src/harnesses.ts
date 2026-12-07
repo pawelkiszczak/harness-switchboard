@@ -129,7 +129,8 @@ export async function applyLaunchRoute(
       break
     }
 
-    case 'opencode': {
+    case 'opencode':
+    case 'opencode2': {
       const overlayDir = options?.overlayDir ?? path.join(os.tmpdir(), 'orca-switchboard')
       const overlayPath = await writeOpenCodeOverlay(engine, route, overlayDir)
       nextEnv.OPENCODE_CONFIG = overlayPath
@@ -188,6 +189,33 @@ export async function applyLaunchRoute(
       nextEnv.OPENAI_BASE_URL = v1Url
       nextEnv.OPENAI_API_KEY = token
       nextEnv.CLINE_MODEL = route.modelId
+      break
+    }
+
+    case 'freehand': {
+      const useAnthropic = engine.apiSupport === 'anthropic'
+      const provider = useAnthropic ? 'anthropic' : 'openai-chat'
+      const apiBase = useAnthropic ? anthUrl : v1Url
+      const apiKeyEnv = useAnthropic ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY'
+      nextEnv[apiKeyEnv] = token
+      nextEnv.OPENAI_BASE_URL = v1Url
+      if (useAnthropic) {
+        nextEnv.ANTHROPIC_BASE_URL = anthUrl
+      }
+      const extraArgs: string[] = []
+      if (!hasFlag(nextCommand, /(?:^|\s)--provider(?:\s|=)/)) {
+        extraArgs.push('--provider', provider)
+      }
+      if (!hasFlag(nextCommand, /(?:^|\s)--api-base(?:\s|=)/)) {
+        extraArgs.push('--api-base', shellQuote(apiBase))
+      }
+      if (!hasFlag(nextCommand, /(?:^|\s)--api-key-env(?:\s|=)/)) {
+        extraArgs.push('--api-key-env', apiKeyEnv)
+      }
+      if (!hasFlag(nextCommand, /(?:^|\s)(?:--model|-m)(?:\s|=)/)) {
+        extraArgs.push('--model', shellQuote(route.modelId))
+      }
+      nextCommand = appendArgs(nextCommand, extraArgs)
       break
     }
 

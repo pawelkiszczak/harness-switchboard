@@ -426,3 +426,52 @@ export async function probeAllEngines(
 ): Promise<EngineStatus[]> {
   return Promise.all(engines.map((engine) => probeEngine(engine, timeoutMs, options)))
 }
+
+export interface ReachabilityResult {
+  online: boolean
+  models: DiscoveredModel[]
+  error?: string
+}
+
+/**
+ * Fast bounded pre-flight check used by `agent.launch.before` when offline fallback is enabled.
+ * Keeps launch overhead tiny (single GET bounded by timeoutMs) while returning live models when available.
+ */
+export async function checkEngineReachable(
+  engine: EngineConfig,
+  timeoutMs: number,
+  options?: ProbeOptions
+): Promise<ReachabilityResult> {
+  if (!engine.enabled) {
+    return { online: false, models: [], error: 'Disabled' }
+  }
+
+  const fetchImpl: FetchLike = options?.fetchImpl ?? (globalThis.fetch as unknown as FetchLike)
+  const root = normalizeBaseUrl(engine.baseUrl)
+  const v1 = openAiBaseUrl(engine.baseUrl)
+
+  const resolvedAuth = await resolveProviderAuth(engine, options?.homeDir)
+  const effectiveApiKey = resolvedAuth.apiKey
+  const headers: Record<string, string> = {}
+  if (effectiveApiKey) {
+    headers.Authorization = `Bearer ${effectiveApiKey}`
+    headers['x-api-key'] = effectiveApiKey
+  }
+
+  if (engine.kind === 'ollama') {
+    const res = await fetchJsonWithTimeout(`${root}/api/tags`, timeoutMs, headers, fetchImpl)
+    if (res.ok) {
+      return { online: true, models: parseOllamaTags(res.data, new Set()) }
+    }
+    return { online: false, models: [], error: res.error ?? 'Unreachable' }
+  }
+
+  const res = await fetchJsonWithTimeout(`${v1}/models`, timeoutMs, headers, fetchImpl)
+  if (res.ok) {
+    return { online: true, models: parseOpenAiModels(res.data) }
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { online: true, models: [], error: `HTTP ${res.status}` }
+  }
+  return { online: false, models: [], error: res.error ?? 'Unreachable' }
+}

@@ -40,6 +40,7 @@ import {
 import './protocol'
 import {
   CONTEXT_PRESETS,
+  DEFAULT_FALLBACK_POLICY,
   EMPTY_FAVORITES,
   EMPTY_HIDDEN,
   modelFavoriteKey,
@@ -49,11 +50,15 @@ import {
   type EngineConfig,
   type EngineKind,
   type EngineStatus,
+  type FallbackPolicy,
   type FavoritesState,
   type HarnessDefinition,
+  type HarnessInstallStatus,
   type HarnessRoute,
   type HiddenState,
-  type PluginSnapshot
+  type OfflineFallbackMode,
+  type PluginSnapshot,
+  type RouteScope
 } from './types'
 
 const FALLBACK_STARTER_HARNESSES = new Set(['claude', 'codex', 'opencode'])
@@ -89,7 +94,9 @@ const busyKeyAtom = atom<string | null>(null)
 const bannerAtom = atom<BannerMessage | null>(null)
 const activeTabAtom = atom('activeTab', 'harnesses', { persist: 'plugin' })
 const showOverviewAtom = atom<boolean>(false)
-const scopeAtom = atom<'global' | 'workspace'>('scope', 'global', { persist: 'plugin' })
+const scopeAtom = atom<RouteScope>('scope', 'global', { persist: 'plugin' })
+const backupModelInputAtom = atom<string | null>(null)
+const confirmUninstallAtom = atom<string | null>(null)
 const harnessFilterAtom = atom<string>('')
 const expandedHarnessAtom = atom<string | null>('claude')
 const expandedEnginesAtom = atom<Record<string, boolean>>({})
@@ -119,6 +126,7 @@ function harnessBrandIcon(harnessId: string): string | null {
     case 'codex':
       return 'assets/icons/color/codex-color.png'
     case 'opencode':
+    case 'opencode2':
       return themedMono('opencode.png')
     case 'gemini':
       return 'assets/icons/color/geminicli-color.png'
@@ -141,6 +149,8 @@ function harnessBrandIcon(harnessId: string): string | null {
       return 'assets/icons/color/kimi-color.png'
     case 'hermes':
       return themedMono('hermesagent.png')
+    case 'freehand':
+      return 'assets/icons/color/microsoft-color.png'
     default:
       return null
   }
@@ -241,6 +251,7 @@ function harnessIcon(harnessId: string): IconName {
     case 'codex':
       return 'terminal'
     case 'opencode':
+    case 'opencode2':
       return 'code'
     case 'gemini':
       return 'zap'
@@ -268,6 +279,8 @@ function harnessIcon(harnessId: string): IconName {
       return 'globe'
     case 'hermes':
       return 'plug'
+    case 'freehand':
+      return 'terminal'
     default:
       return 'terminal'
   }
@@ -351,6 +364,11 @@ function isEngineReferencedByRoute(snap: PluginSnapshot, engineId: string): bool
   if (Object.values(snap.globalRoutes).some((r) => r.mode === 'local' && r.engineId === engineId)) {
     return true
   }
+  for (const repoMap of Object.values(snap.repoRoutes ?? {})) {
+    if (Object.values(repoMap).some((r) => r.mode === 'local' && r.engineId === engineId)) {
+      return true
+    }
+  }
   for (const wsMap of Object.values(snap.workspaceRoutes)) {
     if (Object.values(wsMap).some((r) => r.mode === 'local' && r.engineId === engineId)) {
       return true
@@ -368,16 +386,21 @@ function isEngineActive(snap: PluginSnapshot, status: EngineStatus): boolean {
   )
 }
 
+function getHarnessInstall(snap: PluginSnapshot, harnessId: string): HarnessInstallStatus | null {
+  return snap.harnessInstalls?.[harnessId] ?? null
+}
+
 function isHarnessVisibleInPrimary(
   snap: PluginSnapshot,
   harnessId: string,
-  scope: 'global' | 'workspace'
+  scope: RouteScope
 ): boolean {
   if (isHarnessHidden(snap, harnessId)) return false
   if (isHarnessFav(snap, harnessId)) return true
   if (getEffectiveRoute(snap, harnessId, scope).route?.mode === 'local') return true
+  if (getHarnessInstall(snap, harnessId)?.installed) return true
   const cfg = snap.configFiles.find((f) => f.harnessId === harnessId)
-  if (cfg?.exists || cfg?.hasBackup || cfg?.lastSyncedModel) return true
+  if (cfg?.exists || cfg?.hasBackup || cfg?.lastSyncedModel || cfg?.catalogSyncedAt) return true
   return false
 }
 
@@ -430,16 +453,41 @@ function closestContextPreset(tokens?: number): number {
 function getEffectiveRoute(
   snap: PluginSnapshot,
   harnessId: string,
-  scope: 'global' | 'workspace'
-): { route: HarnessRoute | null; inheritedFromGlobal: boolean } {
+  scope: RouteScope
+): { route: HarnessRoute | null; source: RouteScope | null; inherited: boolean } {
   const wsId = snap.focusedWorkspace?.workspaceId
+  const repoId = snap.focusedWorkspace?.repoId
+  const repoRoutes = snap.repoRoutes ?? {}
+
   if (scope === 'workspace' && wsId) {
     const wsRoute = snap.workspaceRoutes[wsId]?.[harnessId]
-    if (wsRoute) return { route: wsRoute, inheritedFromGlobal: false }
+    if (wsRoute) return { route: wsRoute, source: 'workspace', inherited: false }
+    if (repoId && repoRoutes[repoId]?.[harnessId]) {
+      return { route: repoRoutes[repoId][harnessId], source: 'repo', inherited: true }
+    }
     const globalRoute = snap.globalRoutes[harnessId] ?? null
-    return { route: globalRoute, inheritedFromGlobal: Boolean(globalRoute) }
+    return { route: globalRoute, source: globalRoute ? 'global' : null, inherited: Boolean(globalRoute) }
   }
-  return { route: snap.globalRoutes[harnessId] ?? null, inheritedFromGlobal: false }
+
+  if (scope === 'repo' && repoId) {
+    const repoRoute = repoRoutes[repoId]?.[harnessId]
+    if (repoRoute) return { route: repoRoute, source: 'repo', inherited: false }
+    const globalRoute = snap.globalRoutes[harnessId] ?? null
+    return { route: globalRoute, source: globalRoute ? 'global' : null, inherited: Boolean(globalRoute) }
+  }
+
+  const globalRoute = snap.globalRoutes[harnessId] ?? null
+  return { route: globalRoute, source: globalRoute ? 'global' : null, inherited: false }
+}
+
+function resolveScope(scope: RouteScope, snap: PluginSnapshot): RouteScope {
+  if (scope === 'workspace' && snap.focusedWorkspace?.workspaceId) return 'workspace'
+  if (scope === 'repo' && snap.focusedWorkspace?.repoId) return 'repo'
+  return 'global'
+}
+
+function getFallbackPolicy(snap: PluginSnapshot): FallbackPolicy {
+  return snap.fallbackPolicy ?? DEFAULT_FALLBACK_POLICY
 }
 
 function defaultEngineForHarness(snap: PluginSnapshot, harness: HarnessDefinition): string {
@@ -611,7 +659,7 @@ async function applyHarnessRoute(
   snap: PluginSnapshot,
   harness: HarnessDefinition,
   draft: HarnessDraft,
-  scope: 'global' | 'workspace'
+  scope: RouteScope
 ): Promise<void> {
   const chosenModel = draft.customModelId.trim() || draft.modelId.trim()
   if (!chosenModel) {
@@ -623,7 +671,8 @@ async function applyHarnessRoute(
   }
 
   const wsId = snap.focusedWorkspace?.workspaceId
-  const effectiveScope = scope === 'workspace' && wsId ? 'workspace' : 'global'
+  const repoId = snap.focusedWorkspace?.repoId
+  const effectiveScope = resolveScope(scope, snap)
 
   set(busyKeyAtom, `route:${harness.id}`)
   try {
@@ -631,6 +680,7 @@ async function applyHarnessRoute(
       harnessId: harness.id,
       scope: effectiveScope,
       ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(effectiveScope === 'repo' && repoId ? { repoId } : {}),
       route: {
         mode: 'local' as const,
         engineId: draft.engineId,
@@ -641,9 +691,15 @@ async function applyHarnessRoute(
     set(snapshotAtom, nextSnap)
     const engineName =
       nextSnap.engines.find((e) => e.engine.id === draft.engineId)?.engine.name ?? draft.engineId
+    const scopeLabel =
+      effectiveScope === 'workspace'
+        ? 'worktree'
+        : effectiveScope === 'repo'
+          ? `repo: ${snap.focusedWorkspace?.repoName ?? repoId}`
+          : 'global'
     set(bannerAtom, {
       tone: 'success',
-      text: `${harness.name} routed to ${engineName} · ${chosenModel} (${effectiveScope}).`
+      text: `${harness.name} routed to ${engineName} · ${chosenModel} (${scopeLabel}).`
     })
   } catch (err) {
     showError(err)
@@ -655,16 +711,18 @@ async function applyHarnessRoute(
 async function clearHarnessRoute(
   snap: PluginSnapshot,
   harness: HarnessDefinition,
-  scope: 'global' | 'workspace'
+  scope: RouteScope
 ): Promise<void> {
   const wsId = snap.focusedWorkspace?.workspaceId
-  const effectiveScope = scope === 'workspace' && wsId ? 'workspace' : 'global'
+  const repoId = snap.focusedWorkspace?.repoId
+  const effectiveScope = resolveScope(scope, snap)
   set(busyKeyAtom, `clear:${harness.id}`)
   try {
     const nextSnap = await plugin.request('routes.set', {
       harnessId: harness.id,
       scope: effectiveScope,
       ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(effectiveScope === 'repo' && repoId ? { repoId } : {}),
       route: null
     })
     set(snapshotAtom, nextSnap)
@@ -672,8 +730,10 @@ async function clearHarnessRoute(
       tone: 'neutral',
       text:
         effectiveScope === 'workspace'
-          ? `Cleared workspace override for ${harness.name}.`
-          : `${harness.name} switched back to Cloud / Default.`
+          ? `Cleared worktree override for ${harness.name}.`
+          : effectiveScope === 'repo'
+            ? `Cleared repo pin for ${harness.name}.`
+            : `${harness.name} switched back to Cloud / Default.`
     })
   } catch (err) {
     showError(err)
@@ -682,15 +742,124 @@ async function clearHarnessRoute(
   }
 }
 
-async function syncHarnessFile(harness: HarnessDefinition, workspaceId?: string): Promise<void> {
+async function syncHarnessFile(
+  harness: HarnessDefinition,
+  scopeIds?: { workspaceId?: string; repoId?: string }
+): Promise<void> {
   set(busyKeyAtom, `sync:${harness.id}`)
   try {
     const { result, snapshot } = await plugin.request('config.sync', {
       harnessId: harness.id,
-      ...(workspaceId ? { workspaceId } : {})
+      ...(scopeIds?.workspaceId ? { workspaceId: scopeIds.workspaceId } : {}),
+      ...(scopeIds?.repoId ? { repoId: scopeIds.repoId } : {})
     })
     set(snapshotAtom, snapshot)
     set(bannerAtom, { tone: 'success', text: result.message })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function updateFallbackPolicy(patch: Partial<FallbackPolicy>): Promise<void> {
+  set(busyKeyAtom, 'fallback')
+  try {
+    const nextSnap = await plugin.request('fallback.set', patch)
+    set(snapshotAtom, nextSnap)
+    const fp = getFallbackPolicy(nextSnap)
+    const label =
+      fp.mode === 'cloud'
+        ? 'Fall back to Cloud / Default'
+        : fp.mode === 'backup-engine'
+          ? `Fall back to backup engine (${fp.backupEngineId || 'select one'})`
+          : 'Strict (always inject local route)'
+    set(bannerAtom, { tone: 'success', text: `Offline fallback: ${label}.` })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function publishBotCatalog(harnessIds?: string[]): Promise<void> {
+  set(busyKeyAtom, harnessIds && harnessIds.length === 1 ? `catalog:${harnessIds[0]}` : 'catalog:all')
+  try {
+    const res = await plugin.request(
+      'bots.publishCatalog',
+      harnessIds && harnessIds.length > 0 ? { harnessIds } : {}
+    )
+    set(snapshotAtom, res.snapshot)
+    set(bannerAtom, {
+      tone: res.errors.length > 0 ? 'warning' : res.harnesses.length > 0 ? 'success' : 'neutral',
+      text:
+        res.harnesses.length > 0
+          ? `Published ${res.modelCount} local model(s) to ${res.harnesses.length} Bot/Chat harness registry file(s) without changing cloud defaults.`
+          : res.errors[0] || 'No local models discovered to publish.'
+    })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function installMissingHarness(
+  snap: PluginSnapshot,
+  harness: HarnessDefinition,
+  scope: RouteScope
+): Promise<void> {
+  const wsId = snap.focusedWorkspace?.workspaceId
+  const repoId = snap.focusedWorkspace?.repoId
+  const effectiveScope: RouteScope = harness.install.supportsScopedInstall
+    ? resolveScope(scope, snap)
+    : 'global'
+
+  set(busyKeyAtom, `install:${harness.id}`)
+  set(bannerAtom, {
+    tone: 'neutral',
+    text: `Installing ${harness.name} (${effectiveScope === 'workspace' ? 'worktree' : effectiveScope})…`
+  })
+  try {
+    const res = await plugin.request('harnesses.install', {
+      harnessId: harness.id,
+      scope: effectiveScope,
+      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
+    })
+    set(snapshotAtom, res.snapshot)
+    set(bannerAtom, { tone: 'success', text: res.message })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function uninstallHarness(
+  snap: PluginSnapshot,
+  harness: HarnessDefinition,
+  scope: RouteScope
+): Promise<void> {
+  const wsId = snap.focusedWorkspace?.workspaceId
+  const repoId = snap.focusedWorkspace?.repoId
+  const effectiveScope = resolveScope(scope, snap)
+
+  set(confirmUninstallAtom, null)
+  set(busyKeyAtom, `uninstall:${harness.id}`)
+  set(bannerAtom, {
+    tone: 'neutral',
+    text: `Uninstalling ${harness.name} (${effectiveScope === 'workspace' ? 'worktree' : effectiveScope})…`
+  })
+  try {
+    const res = await plugin.request('harnesses.uninstall', {
+      harnessId: harness.id,
+      scope: effectiveScope,
+      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
+    })
+    set(snapshotAtom, res.snapshot)
+    set(bannerAtom, { tone: 'neutral', text: res.message })
   } catch (err) {
     showError(err)
   } finally {
@@ -831,22 +1000,26 @@ async function restoreAllFiles(): Promise<void> {
   }
 }
 
-async function resetAllRoutes(snap: PluginSnapshot, scope: 'global' | 'workspace'): Promise<void> {
+async function resetAllRoutes(snap: PluginSnapshot, scope: RouteScope): Promise<void> {
   const wsId = snap.focusedWorkspace?.workspaceId
-  const effectiveScope = scope === 'workspace' && wsId ? 'workspace' : 'global'
+  const repoId = snap.focusedWorkspace?.repoId
+  const effectiveScope = resolveScope(scope, snap)
   set(busyKeyAtom, 'resetAll')
   try {
     const nextSnap = await plugin.request('routes.resetAll', {
       scope: effectiveScope,
-      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {})
+      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
     })
     set(snapshotAtom, nextSnap)
     set(bannerAtom, {
       tone: 'neutral',
       text:
         effectiveScope === 'workspace'
-          ? 'Cleared all workspace overrides.'
-          : 'All global harness routes reset to Cloud / Default.'
+          ? 'Cleared all worktree overrides.'
+          : effectiveScope === 'repo'
+            ? `Cleared all repo pins for ${snap.focusedWorkspace?.repoName ?? repoId}.`
+            : 'All global harness routes reset to Cloud / Default.'
     })
   } catch (err) {
     showError(err)
@@ -899,16 +1072,17 @@ function HarnessItem({
 }: {
   snap: PluginSnapshot
   harness: HarnessDefinition
-  scope: 'global' | 'workspace'
+  scope: RouteScope
 }) {
   const busyKey = read(busyKeyAtom)
   const expanded = read(expandedHarnessAtom) === harness.id
   const fav = isHarnessFav(snap, harness.id)
   const hidden = isHarnessHidden(snap, harness.id)
-  const { route, inheritedFromGlobal } = getEffectiveRoute(snap, harness.id, scope)
+  const { route, source: routeSource, inherited } = getEffectiveRoute(snap, harness.id, scope)
   const draft = getOrCreateDraft(snap, harness, route)
   const activeEngine = snap.engines.find((e) => e.engine.id === draft.engineId)
   const configFile = snap.configFiles.find((f) => f.harnessId === harness.id)
+  const install = getHarnessInstall(snap, harness.id)
 
   // Only include active/non-hidden engines (plus whichever engine is currently selected) in the menu.
   const menuEngines = sortEngines(
@@ -969,12 +1143,55 @@ function HarnessItem({
     ? snap.engines.find((e) => e.engine.id === route.engineId)?.engine.name ?? route.engineId
     : null
 
+  const sourceSuffix =
+    inherited && routeSource === 'repo'
+      ? ' (repo)'
+      : inherited && routeSource === 'global'
+        ? ' (global)'
+        : ''
+
+  const effectiveInstallScope: RouteScope = harness.install.supportsScopedInstall
+    ? resolveScope(scope, snap)
+    : 'global'
+
+  const installButtonLabel =
+    effectiveInstallScope === 'workspace'
+      ? 'Install for Worktree'
+      : effectiveInstallScope === 'repo'
+        ? 'Install for Repo'
+        : 'Install Globally'
+
+  const installCommandPreview =
+    effectiveInstallScope === 'global'
+      ? install?.globalCommand ?? ''
+      : install?.scopedCommand ?? install?.globalCommand ?? ''
+
+  const hasExactScopeInstall =
+    effectiveInstallScope === 'workspace'
+      ? Boolean(install?.workspaceInstalled)
+      : effectiveInstallScope === 'repo'
+        ? Boolean(install?.repoInstalled)
+        : Boolean(install?.globalInstalled)
+
+  const confirmKey = `${harness.id}:${effectiveInstallScope}`
+  const awaitingUninstallConfirm = read(confirmUninstallAtom) === confirmKey
+  const uninstallButtonLabel =
+    effectiveInstallScope === 'workspace'
+      ? 'Uninstall from Worktree'
+      : effectiveInstallScope === 'repo'
+        ? 'Uninstall from Repo'
+        : 'Uninstall'
+
   const summary =
     route && route.mode === 'local'
-      ? `${routeEngineName} · ${route.modelId}${inheritedFromGlobal ? ' (global)' : ''}`
-      : configFile?.exists
-        ? 'Cloud / Default · config detected'
-        : 'Cloud / Default'
+      ? `${routeEngineName} · ${route.modelId}${sourceSuffix}${install && !install.installed ? ' · CLI missing' : ''}`
+      : install && !install.installed
+        ? 'Missing CLI · expand to install'
+        : configFile?.catalogModelCount
+          ? `Cloud / Default · ${configFile.catalogModelCount} Bot models synced`
+          : configFile?.exists
+            ? 'Cloud / Default · config detected'
+            : 'Cloud / Default'
 
   const isBusy = busyKey !== null && busyKey.endsWith(`:${harness.id}`)
 
@@ -1029,26 +1246,103 @@ function HarnessItem({
                   <Badge
                     tone={
                       route?.mode === 'local'
-                        ? scope === 'workspace' && !inheritedFromGlobal
+                        ? !inherited && scope === 'workspace'
                           ? 'warning'
                           : 'accent'
                         : 'neutral'
                     }
                   >
                     {route?.mode === 'local'
-                      ? inheritedFromGlobal
-                        ? 'Local · Inherited'
+                      ? inherited
+                        ? routeSource === 'repo'
+                          ? 'Local · Inherited (Repo)'
+                          : 'Local · Inherited (Global)'
                         : scope === 'workspace'
-                          ? 'Local · Workspace'
-                          : 'Local · Active'
+                          ? 'Local · Worktree'
+                          : scope === 'repo'
+                            ? 'Local · Repo'
+                            : 'Local · Active'
                       : 'Cloud / Default'}
                   </Badge>
                   {configFile?.lastSyncedModel ? <Badge tone="success">File synced</Badge> : null}
+                  {configFile?.catalogModelCount ? (
+                    <Badge tone="success">
+                      Bots catalog ({configFile.catalogModelCount})
+                    </Badge>
+                  ) : null}
                 </Row>
                 <Text size="xs" muted>
                   <Code>{harness.configPathLabel}</Code>
                 </Text>
               </Row>
+
+              {/* Routing surface & CLI install clarity */}
+              <Row gap="xs" wrap align="center">
+                {install ? (
+                  <Badge
+                    tone={
+                      !install.installed
+                        ? 'warning'
+                        : install.resolvedScope === 'workspace'
+                          ? 'warning'
+                          : install.resolvedScope === 'repo'
+                            ? 'accent'
+                            : 'success'
+                    }
+                  >
+                    {!install.installed
+                      ? 'Missing CLI'
+                      : install.resolvedScope === 'workspace'
+                        ? 'CLI · Worktree'
+                        : install.resolvedScope === 'repo'
+                          ? 'CLI · Repo'
+                          : 'CLI · Global'}
+                  </Badge>
+                ) : null}
+                <Badge tone="neutral">Terminals · hook</Badge>
+                {harness.supportsBotCatalog ? (
+                  <Badge tone={configFile?.catalogModelCount ? 'success' : 'neutral'}>
+                    Bots &amp; Chat · multi-model catalog
+                  </Badge>
+                ) : harness.supportsBots ? (
+                  <Badge tone={configFile?.lastSyncedModel ? 'success' : 'neutral'}>
+                    Bots &amp; Chat · config sync
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">Terminal CLI only</Badge>
+                )}
+              </Row>
+
+              {/* Inline install card when CLI binary is missing */}
+              {install && !install.installed ? (
+                <Box background="none" border="warning" radius="md" padding="sm">
+                  <Stack gap="xs">
+                    <Text size="xs" weight="medium">
+                      {harness.name} CLI is not installed yet
+                      {scope !== 'global' && !harness.install.supportsScopedInstall
+                        ? ' (official installer installs globally)'
+                        : ''}
+                    </Text>
+                    {installCommandPreview ? (
+                      <Text size="xs" muted>
+                        <Code>{installCommandPreview}</Code>
+                      </Text>
+                    ) : null}
+                    <Row gap="xs" wrap>
+                      <Button
+                        variant="solid"
+                        tone="warning"
+                        size="sm"
+                        icon="download"
+                        disabled={busyKey !== null}
+                        onPress={() => installMissingHarness(snap, harness, scope)}
+                      >
+                        {busyKey === `install:${harness.id}` ? 'Installing…' : installButtonLabel}
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Box>
+              ) : null}
 
               {/* Configuration fields group */}
               <Stack gap="sm">
@@ -1169,9 +1463,13 @@ function HarnessItem({
                     disabled={isBusy}
                     onPress={() => applyHarnessRoute(snap, harness, draft, scope)}
                   >
-                    {scope === 'workspace' ? 'Apply to Workspace' : 'Use Local'}
+                    {scope === 'workspace'
+                      ? 'Apply to Worktree'
+                      : scope === 'repo'
+                        ? 'Pin to Repo'
+                        : 'Use Local'}
                   </Button>
-                  {route?.mode === 'local' && !inheritedFromGlobal ? (
+                  {route?.mode === 'local' && !inherited ? (
                     <Button
                       variant="outline"
                       size="sm"
@@ -1179,7 +1477,11 @@ function HarnessItem({
                       disabled={isBusy}
                       onPress={() => clearHarnessRoute(snap, harness, scope)}
                     >
-                      {scope === 'workspace' ? 'Clear Override' : 'Use Cloud'}
+                      {scope === 'workspace'
+                        ? 'Clear Override'
+                        : scope === 'repo'
+                          ? 'Clear Repo Pin'
+                          : 'Use Cloud'}
                     </Button>
                   ) : null}
                   {route?.mode === 'local' ? (
@@ -1190,14 +1492,83 @@ function HarnessItem({
                       tooltip={`Write to ${harness.configPathLabel} (backs up existing file)`}
                       disabled={isBusy}
                       onPress={() =>
-                        syncHarnessFile(
-                          harness,
-                          scope === 'workspace' ? snap.focusedWorkspace?.workspaceId : undefined
-                        )
+                        syncHarnessFile(harness, {
+                          ...(scope === 'workspace' && snap.focusedWorkspace?.workspaceId
+                            ? { workspaceId: snap.focusedWorkspace.workspaceId }
+                            : {}),
+                          ...(scope === 'repo' && snap.focusedWorkspace?.repoId
+                            ? { repoId: snap.focusedWorkspace.repoId }
+                            : {})
+                        })
                       }
                     >
                       Sync File
                     </Button>
+                  ) : null}
+                  {install?.installed &&
+                  scope !== 'global' &&
+                  harness.install.supportsScopedInstall &&
+                  !hasExactScopeInstall ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      icon="download"
+                      tooltip={`Install isolated ${harness.name} CLI for this ${scope === 'repo' ? 'repo' : 'worktree'}`}
+                      disabled={busyKey !== null}
+                      onPress={() => installMissingHarness(snap, harness, scope)}
+                    >
+                      {busyKey === `install:${harness.id}` ? 'Installing…' : installButtonLabel}
+                    </Button>
+                  ) : null}
+                  {hasExactScopeInstall ? (
+                    awaitingUninstallConfirm ? (
+                      <>
+                        <Button
+                          variant="solid"
+                          tone="danger"
+                          size="sm"
+                          icon="delete"
+                          disabled={busyKey !== null}
+                          onPress={() => uninstallHarness(snap, harness, effectiveInstallScope)}
+                        >
+                          {busyKey === `uninstall:${harness.id}`
+                            ? 'Uninstalling…'
+                            : 'Confirm Uninstall'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyKey !== null}
+                          onPress={() => set(confirmUninstallAtom, null)}
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        tone="danger"
+                        size="sm"
+                        icon="delete"
+                        tooltip={
+                          effectiveInstallScope === 'global'
+                            ? `Uninstall global ${harness.name} CLI`
+                            : `Uninstall ${effectiveInstallScope === 'repo' ? 'repo' : 'worktree'}-scoped ${harness.name} CLI`
+                        }
+                        disabled={busyKey !== null}
+                        onPress={() => {
+                          if (effectiveInstallScope === 'global') {
+                            set(confirmUninstallAtom, confirmKey)
+                          } else {
+                            void uninstallHarness(snap, harness, effectiveInstallScope)
+                          }
+                        }}
+                      >
+                        {busyKey === `uninstall:${harness.id}`
+                          ? 'Uninstalling…'
+                          : uninstallButtonLabel}
+                      </Button>
+                    )
                   ) : null}
                   <Button
                     variant="ghost"
@@ -1231,16 +1602,19 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
   const scope = read(scopeAtom)
   const filter = read(harnessFilterAtom).trim().toLowerCase()
   const busyKey = read(busyKeyAtom)
+  const fallback = getFallbackPolicy(snap)
+  const backupModelDraft = read(backupModelInputAtom) ?? fallback.backupModelId
 
   const ws = snap.focusedWorkspace
-  const effectiveScope: 'global' | 'workspace' = scope === 'workspace' && ws ? 'workspace' : 'global'
+  const effectiveScope = resolveScope(scope, snap)
 
   const rankHarness = (h: HarnessDefinition): number => {
     if (isHarnessFav(snap, h.id)) return 0
     if (getEffectiveRoute(snap, h.id, effectiveScope).route?.mode === 'local') return 1
+    if (getHarnessInstall(snap, h.id)?.installed) return 2
     const cfg = snap.configFiles.find((f) => f.harnessId === h.id)
-    if (cfg?.exists) return 2
-    return 3
+    if (cfg?.exists || cfg?.catalogModelCount) return 3
+    return 4
   }
 
   const allSorted = [...snap.harnesses].sort((a, b) => rankHarness(a) - rankHarness(b))
@@ -1265,11 +1639,50 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
   const primaryIds = new Set(primaryHarnesses.map((h) => h.id))
   const otherHarnesses = allSorted.filter((h) => !primaryIds.has(h.id))
 
-  const activeCount = Object.values(
+  const activeScopeMap =
     effectiveScope === 'workspace' && ws
       ? snap.workspaceRoutes[ws.workspaceId] ?? {}
-      : snap.globalRoutes
-  ).filter((r) => r.mode === 'local').length
+      : effectiveScope === 'repo' && ws?.repoId
+        ? (snap.repoRoutes ?? {})[ws.repoId] ?? {}
+        : snap.globalRoutes
+
+  const activeCount = Object.values(activeScopeMap).filter((r) => r.mode === 'local').length
+
+  const scopeOptions: Array<{ value: RouteScope; label: string }> = [
+    { value: 'global', label: 'Global (all Orca workspaces)' }
+  ]
+  if (ws?.repoId) {
+    scopeOptions.push({
+      value: 'repo',
+      label: `This repo (${ws.repoName ?? ws.repoId})`
+    })
+  }
+  if (ws) {
+    scopeOptions.push({
+      value: 'workspace',
+      label: `This worktree (${ws.displayName})`
+    })
+  }
+
+  const backupEngineOptions = [
+    { value: '', label: 'Select a backup engine…' },
+    ...snap.engines
+      .filter((e) => e.engine.enabled)
+      .map((e) => ({
+        value: e.engine.id,
+        label: `${e.engine.name} (${e.online ? 'online' : 'offline'})`
+      }))
+  ]
+
+  const fallbackSummary =
+    fallback.mode === 'cloud'
+      ? 'Cloud'
+      : fallback.mode === 'backup-engine'
+        ? `Backup: ${
+            snap.engines.find((e) => e.engine.id === fallback.backupEngineId)?.engine.name ??
+            (fallback.backupEngineId || 'unset')
+          }`
+        : 'Strict'
 
   return (
     <Stack gap="md">
@@ -1280,25 +1693,27 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
             <Select
               label="Routing Scope"
               value={effectiveScope}
-              options={[
-                { value: 'global', label: 'Global (all Orca workspaces)' },
-                { value: 'workspace', label: `This workspace (${ws.displayName})` }
-              ]}
-              onChange={(val) => set(scopeAtom, val === 'workspace' ? 'workspace' : 'global')}
+              options={scopeOptions}
+              onChange={(val) =>
+                set(
+                  scopeAtom,
+                  val === 'workspace' ? 'workspace' : val === 'repo' ? 'repo' : 'global'
+                )
+              }
             />
           ) : null}
           <Input
             label="Filter harnesses"
             labelHidden
             type="search"
-            placeholder="Filter all harnesses (claude, codex, omp…)"
+            placeholder="Filter all harnesses (claude, codex, freehand, omp…)"
             value={read(harnessFilterAtom)}
             onChange={(val) => set(harnessFilterAtom, val)}
           />
           {activeCount > 0 ? (
             <Row justify="between" align="center" wrap gap="xs">
               <Text size="xs" muted>
-                {activeCount} harness{activeCount === 1 ? '' : 'es'} routed locally
+                {activeCount} harness{activeCount === 1 ? '' : 'es'} routed locally in this scope
               </Text>
               <Button
                 variant="ghost"
@@ -1307,11 +1722,72 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
                 disabled={busyKey !== null}
                 onPress={() => resetAllRoutes(snap, effectiveScope)}
               >
-                Reset all to Cloud
+                {effectiveScope === 'repo'
+                  ? 'Clear repo pins'
+                  : effectiveScope === 'workspace'
+                    ? 'Clear overrides'
+                    : 'Reset all to Cloud'}
               </Button>
             </Row>
           ) : null}
         </Stack>
+      </Box>
+
+      {/* Health-aware offline fallback policy */}
+      <Box background="card" border radius="md" paddingX="sm" paddingY="xs">
+        <Collapsible
+          title={`Offline Fallback · ${fallbackSummary}`}
+          description="Pre-flight check in agent.launch.before when a local engine is down"
+        >
+          <Stack gap="sm">
+            <Select
+              label="When primary local engine is offline"
+              value={fallback.mode}
+              options={[
+                { value: 'strict', label: 'Strict — always inject configured local route' },
+                { value: 'cloud', label: 'Fall back to Cloud / Default' },
+                { value: 'backup-engine', label: 'Fall back to Backup Engine (then Cloud)' }
+              ]}
+              onChange={(val) =>
+                updateFallbackPolicy({ mode: val as OfflineFallbackMode })
+              }
+            />
+            {fallback.mode === 'backup-engine' ? (
+              <Stack gap="xs">
+                <Select
+                  label="Backup Engine"
+                  value={fallback.backupEngineId}
+                  options={backupEngineOptions}
+                  onChange={(val) => updateFallbackPolicy({ backupEngineId: val })}
+                />
+                <Box direction="row" align="end" gap="xs">
+                  <Box grow minWidth={0}>
+                    <Input
+                      label="Backup Model ID (optional)"
+                      placeholder="Auto-pick first live model or keep route model"
+                      value={backupModelDraft}
+                      onChange={(val) => set(backupModelInputAtom, val)}
+                    />
+                  </Box>
+                  <Box shrink={false}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busyKey === 'fallback' || backupModelDraft === fallback.backupModelId}
+                      onPress={() => {
+                        void updateFallbackPolicy({ backupModelId: backupModelDraft.trim() }).then(
+                          () => set(backupModelInputAtom, null)
+                        )
+                      }}
+                    >
+                      Save
+                    </Button>
+                  </Box>
+                </Box>
+              </Stack>
+            ) : null}
+          </Stack>
+        </Collapsible>
       </Box>
 
       {/* Main harness list */}
@@ -1350,8 +1826,8 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
           {otherHarnesses.length > 0 ? (
             <Box background="card" border radius="md" paddingX="sm" paddingY="xs">
               <Collapsible
-                title={`Unused & hidden harnesses (${otherHarnesses.length})`}
-                description="Not detected on disk or hidden from main list"
+                title={`Missing & unused harnesses (${otherHarnesses.length})`}
+                description="Expand any missing harness to install it for the active scope"
               >
                 <Stack gap="xs">
                   {otherHarnesses.map((harness) => (
@@ -1836,14 +2312,19 @@ function ConfigFileRow({
   const harness = snap.harnesses.find((h) => h.id === file.harnessId)
   const route = snap.globalRoutes[file.harnessId]
   const fav = isHarnessFav(snap, file.harnessId)
-  const isBusy = busyKey === `sync:${file.harnessId}` || busyKey === `restore:${file.harnessId}`
+  const isBusy =
+    busyKey === `sync:${file.harnessId}` ||
+    busyKey === `restore:${file.harnessId}` ||
+    busyKey === `catalog:${file.harnessId}` ||
+    busyKey === 'catalog:all'
   const hasLocalRoute = route?.mode === 'local'
+  const hasCatalog = Boolean(file.catalogModelCount && file.catalogModelCount > 0)
 
   return (
     <Box
       key={file.harnessId}
-      background={hasLocalRoute || file.lastSyncedModel ? 'card' : 'none'}
-      border={file.lastSyncedModel ? 'success' : true}
+      background={hasLocalRoute || file.lastSyncedModel || hasCatalog ? 'card' : 'none'}
+      border={file.lastSyncedModel || hasCatalog ? 'success' : true}
       radius="md"
       padding="sm"
     >
@@ -1858,19 +2339,33 @@ function ConfigFileRow({
             <Row gap="xs" wrap>
               <Badge tone="neutral">{file.exists ? 'Exists' : 'Not created'}</Badge>
               {file.hasBackup ? <Badge tone="success">Backup</Badge> : null}
+              {hasCatalog ? <Badge tone="accent">Bots catalog</Badge> : null}
             </Row>
           }
         />
 
-        {file.lastSyncedModel ? (
+        {file.lastSyncedModel || hasCatalog ? (
           <KeyValue
             label={`${file.harnessName} sync state`}
             items={[
-              {
-                label: 'Synced',
-                value: `${file.lastSyncedEngine ?? 'Local'} · ${file.lastSyncedModel}`,
-                tone: 'success' as const
-              }
+              ...(file.lastSyncedModel
+                ? [
+                    {
+                      label: 'Route',
+                      value: `${file.lastSyncedEngine ?? 'Local'} · ${file.lastSyncedModel}`,
+                      tone: 'success' as const
+                    }
+                  ]
+                : []),
+              ...(hasCatalog
+                ? [
+                    {
+                      label: 'Bots catalog',
+                      value: `${file.catalogModelCount} local model(s) registered`,
+                      tone: 'accent' as const
+                    }
+                  ]
+                : [])
             ]}
           />
         ) : null}
@@ -1886,12 +2381,24 @@ function ConfigFileRow({
             >
               Sync Local Route
             </Button>
-          ) : (
+          ) : null}
+          {harness?.supportsBotCatalog ? (
+            <Button
+              variant="outline"
+              size="xs"
+              icon="bot"
+              disabled={isBusy}
+              onPress={() => publishBotCatalog([harness.id])}
+            >
+              Publish Bots Catalog
+            </Button>
+          ) : null}
+          {!hasLocalRoute && !harness?.supportsBotCatalog ? (
             <Text size="xs" muted>
               Set a local route in Harnesses tab to sync.
             </Text>
-          )}
-          {file.hasBackup || file.lastSyncedModel ? (
+          ) : null}
+          {file.hasBackup || file.lastSyncedModel || hasCatalog ? (
             <Button
               variant="ghost"
               size="xs"
@@ -1932,6 +2439,7 @@ function ConfigsTab({ snap }: { snap: PluginSnapshot }) {
       (f.exists ||
         f.hasBackup ||
         Boolean(f.lastSyncedModel) ||
+        Boolean(f.catalogModelCount) ||
         isHarnessFav(snap, f.harnessId) ||
         snap.globalRoutes[f.harnessId]?.mode === 'local')
   )
@@ -1942,23 +2450,64 @@ function ConfigsTab({ snap }: { snap: PluginSnapshot }) {
     (r) => r.mode === 'local' && Boolean(r.modelId)
   ).length
   const restorableCount = snap.configFiles.filter(
-    (f) => f.hasBackup || Boolean(f.lastSyncedModel)
+    (f) => f.hasBackup || Boolean(f.lastSyncedModel) || Boolean(f.catalogModelCount)
   ).length
+  const discoveredModelCount = snap.engines
+    .filter((e) => e.engine.enabled && !isEngineHidden(snap, e.engine.id))
+    .reduce(
+      (sum, e) =>
+        sum + e.models.filter((m) => !isModelHidden(snap, e.engine.id, m.id)).length,
+      0
+    )
 
   return (
     <Stack gap="md">
+      {/* Orca Bots & Native Chat multi-model catalog card */}
+      <Box background="card" border="accent" radius="md" padding="sm">
+        <Stack gap="sm">
+          <BrandRow
+            imageSrc={null}
+            fallbackIcon="bot"
+            title="Orca Bots & Native Chat Catalog"
+            description="Export all local models without changing cloud defaults"
+            listLabel="Orca Bots catalog"
+            actions={<Badge tone="success">Non-destructive</Badge>}
+          />
+          <Text size="xs" muted>
+            Orca Bots and Native Chat read harness provider files instead of terminal launch hooks.
+            Publish all discovered local models into Pi, OMP, OpenCode / OpenCode 2, Codex, and
+            Hermes so every model shows up in Bot &amp; Chat pickers alongside cloud models.
+          </Text>
+          <Row gap="xs" wrap>
+            <Button
+              variant="solid"
+              tone="accent"
+              size="sm"
+              icon="bot"
+              disabled={busyKey !== null || discoveredModelCount === 0}
+              onPress={() => publishBotCatalog()}
+            >
+              {discoveredModelCount > 0
+                ? `Publish ${discoveredModelCount} Model${discoveredModelCount === 1 ? '' : 's'} to Bots & Chat`
+                : 'Publish to Bots & Chat'}
+            </Button>
+          </Row>
+        </Stack>
+      </Box>
+
       <Stack gap="sm">
         <Callout tone="neutral" icon="info">
           <Text size="xs">
-            Orca&apos;s launch hook routes agents without touching hidden files. Sync files only
-            when you want external terminals or IDE extensions (like Cline) to share the same local
-            model. Originals are backed up to <Code>.switchboard.bak</Code>.
+            Orca&apos;s launch hook routes terminal agents without touching hidden files. Sync
+            individual route files when you want external terminals, Claude Bots, or IDE extensions
+            (like Cline) to share the same default local model. Originals are backed up to{' '}
+            <Code>.switchboard.bak</Code>.
           </Text>
         </Callout>
 
         <Row gap="xs" wrap>
           <Button
-            variant="solid"
+            variant="outline"
             tone="accent"
             size="sm"
             icon="file-text"
@@ -2037,7 +2586,7 @@ function FeatureCard({
 }
 
 function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
-  const harnessCount = snap?.harnesses.length ?? 16
+  const harnessCount = snap?.harnesses.length ?? 18
   const engineCount = snap?.engines.length ?? 6
 
   return (
@@ -2054,17 +2603,18 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
         <Stack gap="sm">
           <Row justify="between" align="center" wrap gap="xs">
             <Heading level={3}>Harness Switchboard</Heading>
-            <Badge tone="accent">v0.1.1</Badge>
+            <Badge tone="accent">v0.2.0</Badge>
           </Row>
           <Text size="xs" muted>
-            Route any local inference engine into any coding agent harness right from Orca&apos;s
-            sidebar — no more hand-editing hidden JSON or TOML files.
+            Route any local inference engine into 18 coding agent harnesses, Orca Bots, and Native
+            Chat right from Orca&apos;s sidebar — no more hand-editing hidden JSON or TOML files.
           </Text>
           <Row gap="xs" wrap>
             <Badge tone="neutral">{harnessCount} harnesses</Badge>
             <Badge tone="neutral">{engineCount}+ engines</Badge>
-            <Badge tone="success">Hybrid routing</Badge>
-            <Badge tone="neutral">Auto-backups</Badge>
+            <Badge tone="success">Bots &amp; Chat</Badge>
+            <Badge tone="neutral">Offline fallback</Badge>
+            <Badge tone="neutral">Repo pinning</Badge>
           </Row>
         </Stack>
       </Box>
@@ -2073,11 +2623,35 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
         <Heading level={3}>Key Features</Heading>
 
         <FeatureCard
+          icon="bot"
+          title="Orca Bots & Native Chat Local Catalog"
+          badge="Non-destructive"
+          badgeTone="success"
+          body="Publish all discovered local models into Pi, OMP, OpenCode / OpenCode 2, Codex, and Hermes provider registries without touching your default cloud model — making every local model selectable directly inside Orca Bot & Native Chat pickers."
+        />
+
+        <FeatureCard
           icon="zap"
-          title="Non-Destructive Launch Routing"
-          badge="Global & Workspace"
+          title="3-Tier Launch Routing (Worktree → Repo → Global)"
+          badge="Zero-touch hook"
           badgeTone="accent"
-          body="Uses Orca's agent.launch.before hook to inject env vars, CLI flags, and isolated overlays (such as OPENCODE_CONFIG) per launch. Run Cloud in one worktree and local oMLX in another simultaneously."
+          body="Pin a local route globally, to an entire Git repository (persisting across fresh worktrees), or to a single worktree. Uses Orca's agent.launch.before hook to inject env vars, flags, and OPENCODE_CONFIG overlays."
+        />
+
+        <FeatureCard
+          icon="activity"
+          title="Health-Aware Offline Fallback"
+          badge="Pre-flight check"
+          badgeTone="warning"
+          body="Optional fast reachability check before launching an agent. If your local server is stopped, automatically fall back to Cloud / Default or a backup local engine and notify you immediately."
+        />
+
+        <FeatureCard
+          icon="download"
+          title="Scoped Harness Installer (Global / Repo / Worktree)"
+          badge="Zero git noise"
+          badgeTone="neutral"
+          body="Detects missing CLIs across all 18 harnesses and installs them at your selected scope (Global, This repo, or This worktree). Scoped npm/uv installs live under ~/.orca-switchboard/tools/ and are prepended to PATH automatically on launch."
         />
 
         <FeatureCard
@@ -2098,18 +2672,10 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
 
         <FeatureCard
           icon="star"
-          title="Favourites & Decluttered Menus"
+          title="Favourites, Decluttered Menus & Brand Icons"
           badge="Clean UI"
           badgeTone="neutral"
-          body="Pin your go-to harnesses, engines, and models with ☆ so they stay at the top of every list and dropdown. Unused or hidden items collapse into tidy drawers and stay out of menus."
-        />
-
-        <FeatureCard
-          icon="layers"
-          title="Official Theme-Aware Brand Icons"
-          badge="Light & Dark"
-          badgeTone="neutral"
-          body="Bundled MIT-licensed official brand logos for harnesses, inference servers, and model families (Gemma, Qwen, DeepSeek, Llama, Mistral, NVIDIA, IBM, Claude, OpenAI, and more) that adapt automatically to Orca's theme."
+          body="Pin your go-to harnesses, engines, and models with ☆, fold unused items into tidy drawers, and enjoy bundled light/dark MIT brand logos for harnesses, servers, and model families."
         />
       </Stack>
 
@@ -2138,9 +2704,10 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
             label="Commands and settings"
             items={[
               { label: 'Refresh', value: 'Harness Switchboard: Refresh Inference Engines' },
+              { label: 'Bots Catalog', value: 'Harness Switchboard: Publish Local Models to Orca Bots & Native Chat' },
               { label: 'Sync All', value: 'Harness Switchboard: Sync Active Harnesses to Config Files' },
               { label: 'Reset All', value: 'Harness Switchboard: Switch All Harnesses to Cloud / Default' },
-              { label: 'Settings', value: 'Probe timeout · Default context · Auto-sync files' }
+              { label: 'Settings', value: 'Probe timeout · Default context · Auto-sync · Offline fallback' }
             ]}
           />
         </Stack>
@@ -2168,9 +2735,25 @@ export default function Panel() {
   const showOverview = read(showOverviewAtom)
 
   const onlineEngines = snap ? snap.engines.filter((e) => e.online).length : 0
-  const activeLocalRoutes = snap
-    ? Object.values(snap.globalRoutes).filter((r) => r.mode === 'local').length
-    : 0
+  const activeRouteIds = new Set<string>()
+  if (snap) {
+    for (const [id, r] of Object.entries(snap.globalRoutes)) {
+      if (r.mode === 'local') activeRouteIds.add(id)
+    }
+    const rId = snap.focusedWorkspace?.repoId
+    if (rId) {
+      for (const [id, r] of Object.entries((snap.repoRoutes ?? {})[rId] ?? {})) {
+        if (r.mode === 'local') activeRouteIds.add(id)
+      }
+    }
+    const wId = snap.focusedWorkspace?.workspaceId
+    if (wId) {
+      for (const [id, r] of Object.entries(snap.workspaceRoutes[wId] ?? {})) {
+        if (r.mode === 'local') activeRouteIds.add(id)
+      }
+    }
+  }
+  const activeLocalRoutes = activeRouteIds.size
 
   return (
     <Stack gap="md">

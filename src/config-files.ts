@@ -9,6 +9,7 @@ import {
   findHarnessDefinition,
   openAiBaseUrl,
   type ConfigFileStatus,
+  type DiscoveredModel,
   type EngineConfig,
   type HarnessDefinition,
   type HarnessRoute
@@ -21,9 +22,16 @@ const YAML_BEGIN = '# BEGIN switchboard (managed by Orca Switchboard plugin)'
 const YAML_END = '# END switchboard'
 
 export interface SyncMetadata {
-  lastSyncedAt: number
-  lastSyncedModel: string
-  lastSyncedEngine: string
+  lastSyncedAt?: number
+  lastSyncedModel?: string
+  lastSyncedEngine?: string
+  catalogSyncedAt?: number
+  catalogModelCount?: number
+}
+
+export interface CatalogEngineEntry {
+  engine: EngineConfig
+  models: DiscoveredModel[]
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -42,6 +50,7 @@ export function resolveConfigPath(harnessId: string, homeDir: string = os.homedi
     case 'codex':
       return path.join(homeDir, '.codex', 'config.toml')
     case 'opencode':
+    case 'opencode2':
       return path.join(homeDir, '.config', 'opencode', 'opencode.json')
     case 'gemini':
       return path.join(homeDir, '.gemini', 'settings.json')
@@ -69,6 +78,8 @@ export function resolveConfigPath(harnessId: string, homeDir: string = os.homedi
       return path.join(homeDir, '.kimi', 'config.toml')
     case 'hermes':
       return path.join(homeDir, '.hermes', 'config.json')
+    case 'freehand':
+      return path.join(homeDir, '.freehand', 'config.json')
     default:
       return path.join(homeDir, `.${harnessId}`, 'settings.json')
   }
@@ -160,6 +171,10 @@ export async function inspectConfigFiles(
         lastSyncedAt: meta?.lastSyncedAt ?? null,
         lastSyncedModel: meta?.lastSyncedModel ?? null,
         lastSyncedEngine: meta?.lastSyncedEngine ?? null,
+        ...(typeof meta?.catalogSyncedAt === 'number' ? { catalogSyncedAt: meta.catalogSyncedAt } : {}),
+        ...(typeof meta?.catalogModelCount === 'number'
+          ? { catalogModelCount: meta.catalogModelCount }
+          : {}),
         format: harness.configFormat
       }
     })
@@ -200,7 +215,8 @@ export async function syncHarnessConfigFile(
       break
     }
 
-    case 'opencode': {
+    case 'opencode':
+    case 'opencode2': {
       const json = await readJsonObject(configPath)
       const provider = asObject(json.provider)
       const existingProvider = asObject(provider[providerId])
@@ -236,20 +252,31 @@ export async function syncHarnessConfigFile(
     case 'omp': {
       const json = await readJsonObject(configPath)
       const providers = asObject(json.providers)
+      const existingProvider = asObject(providers[providerId])
+      const existingModels = Array.isArray(existingProvider.models)
+        ? existingProvider.models.filter(
+            (m): m is Record<string, unknown> =>
+              Boolean(m) && typeof m === 'object' && !Array.isArray(m)
+          )
+        : []
+      const newEntry = {
+        id: route.modelId,
+        name: route.modelId,
+        contextWindow: route.contextLength,
+        maxTokens: Math.min(16384, Math.floor(route.contextLength / 2)),
+        reasoning: false,
+        input: ['text']
+      }
+      const nextModels = [
+        ...existingModels.filter((m) => m.id !== route.modelId),
+        newEntry
+      ]
       providers[providerId] = {
+        ...existingProvider,
         baseUrl: v1Url,
         apiKey: token,
         api: 'openai-completions',
-        models: [
-          {
-            id: route.modelId,
-            name: route.modelId,
-            contextWindow: route.contextLength,
-            maxTokens: Math.min(16384, Math.floor(route.contextLength / 2)),
-            reasoning: false,
-            input: ['text']
-          }
-        ]
+        models: nextModels
       }
       json.providers = providers
       await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
@@ -357,6 +384,18 @@ export async function syncHarnessConfigFile(
       break
     }
 
+    case 'freehand': {
+      const json = await readJsonObject(configPath)
+      const useAnthropic = engine.apiSupport === 'anthropic'
+      json.provider = useAnthropic ? 'anthropic' : 'openai-chat'
+      json.model = route.modelId
+      json.api_base = useAnthropic ? anthUrl : v1Url
+      json.api_key_env = useAnthropic ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY'
+      json.auth = engine.apiKey ? 'api_key' : 'none'
+      await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+      break
+    }
+
     default: {
       // Generic JSON settings merge (cursor, amp, droid, kilo, hermes, etc.)
       const json = await readJsonObject(configPath)
@@ -382,6 +421,161 @@ export async function syncHarnessConfigFile(
       lastSyncedAt: Date.now(),
       lastSyncedModel: route.modelId,
       lastSyncedEngine: engine.name
+    }
+  }
+}
+
+/**
+ * Publishes all discovered local engines & models into multi-provider harness config files
+ * (Pi, OMP, OpenCode / OpenCode 2, Codex, Hermes) WITHOUT overwriting the user's default cloud model.
+ * Makes local models immediately selectable inside Orca Bots and Native Chat pickers.
+ */
+export async function publishBotCatalogToConfigFile(
+  harnessId: string,
+  entries: readonly CatalogEngineEntry[],
+  defaultContextLength: number = 65536,
+  homeDir: string = os.homedir(),
+  existingMeta?: SyncMetadata
+): Promise<{ path: string; modelCount: number; metadata: SyncMetadata }> {
+  const def = findHarnessDefinition(harnessId)
+  const canonicalId = def ? def.id : harnessId
+  const configPath = resolveConfigPath(canonicalId, homeDir)
+  const validEntries = entries.filter((e) => e.models.length > 0)
+  const totalModels = validEntries.reduce((sum, e) => sum + e.models.length, 0)
+
+  await ensureBackup(configPath)
+
+  switch (canonicalId) {
+    case 'pi':
+    case 'omp': {
+      const json = await readJsonObject(configPath)
+      const providers = asObject(json.providers)
+      for (const { engine, models } of validEntries) {
+        const providerId = `local-${engine.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+        const v1Url = openAiBaseUrl(engine.baseUrl)
+        const token = engine.apiKey || engine.kind || 'local'
+        providers[providerId] = {
+          baseUrl: v1Url,
+          apiKey: token,
+          api: 'openai-completions',
+          models: models.map((m) => {
+            const ctx = m.contextLength ?? defaultContextLength
+            return {
+              id: m.id,
+              name: m.id,
+              contextWindow: ctx,
+              maxTokens: Math.min(16384, Math.floor(ctx / 2)),
+              reasoning: false,
+              input: ['text']
+            }
+          })
+        }
+      }
+      json.providers = providers
+      await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+      break
+    }
+
+    case 'opencode':
+    case 'opencode2': {
+      const json = await readJsonObject(configPath)
+      const provider = asObject(json.provider)
+      for (const { engine, models } of validEntries) {
+        const providerId = `local-${engine.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+        const v1Url = openAiBaseUrl(engine.baseUrl)
+        const token = engine.apiKey || engine.kind || 'local'
+        const existingProvider = asObject(provider[providerId])
+        const modelMap: Record<string, unknown> = {}
+        for (const m of models) {
+          const ctx = m.contextLength ?? defaultContextLength
+          modelMap[m.id] = {
+            name: m.id,
+            limit: {
+              context: ctx,
+              output: Math.min(16384, Math.floor(ctx / 2))
+            }
+          }
+        }
+        provider[providerId] = {
+          ...existingProvider,
+          npm: '@ai-sdk/openai-compatible',
+          name: `${engine.name} (Local)`,
+          options: {
+            ...asObject(existingProvider.options),
+            baseURL: v1Url,
+            apiKey: token
+          },
+          models: modelMap
+        }
+      }
+      if (!json.$schema) {
+        json.$schema = 'https://opencode.ai/config.json'
+      }
+      json.provider = provider
+      // Preserve existing json.model (default cloud model) untouched.
+      await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+      break
+    }
+
+    case 'codex': {
+      const existing = (await fileExists(configPath)) ? await fs.readFile(configPath, 'utf8') : ''
+      const cleaned = stripManagedBlock(existing, TOML_BEGIN, TOML_END)
+      const sections: string[] = [TOML_BEGIN]
+      for (const { engine } of validEntries) {
+        const providerKey = `local_${engine.id.replace(/[^a-zA-Z0-9_]/g, '_')}`
+        const v1Url = openAiBaseUrl(engine.baseUrl)
+        sections.push(
+          `[model_providers.${providerKey}]`,
+          `name = ${escapeTomlString(`${engine.name} (Local)`)}`,
+          `base_url = ${escapeTomlString(v1Url)}`,
+          `env_key = "OPENAI_API_KEY"`,
+          `wire_api = "chat"`,
+          ''
+        )
+      }
+      sections.push(TOML_END)
+      const prefix = cleaned.trimEnd()
+      const finalToml = prefix ? `${prefix}\n\n${sections.join('\n')}\n` : `${sections.join('\n')}\n`
+      // Preserves existing top-level `model` and `model_provider` untouched.
+      await atomicWrite(configPath, finalToml)
+      break
+    }
+
+    case 'hermes': {
+      const json = await readJsonObject(configPath)
+      const localProviders = asObject(json.localProviders)
+      for (const { engine, models } of validEntries) {
+        const providerId = `local-${engine.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+        localProviders[providerId] = {
+          name: `${engine.name} (Local)`,
+          baseUrl: openAiBaseUrl(engine.baseUrl),
+          anthropicBaseUrl: anthropicBaseUrl(engine.baseUrl),
+          apiKey: engine.apiKey || engine.kind || 'local',
+          models: models.map((m) => ({
+            id: m.id,
+            contextLength: m.contextLength ?? defaultContextLength
+          }))
+        }
+      }
+      json.localProviders = localProviders
+      // Preserve existing top-level default model/baseUrl untouched.
+      await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+      break
+    }
+
+    default:
+      throw new Error(`Harness '${canonicalId}' does not support multi-provider Bot catalog sync.`)
+  }
+
+  return {
+    path: configPath,
+    modelCount: totalModels,
+    metadata: {
+      ...(existingMeta?.lastSyncedAt ? { lastSyncedAt: existingMeta.lastSyncedAt } : {}),
+      ...(existingMeta?.lastSyncedModel ? { lastSyncedModel: existingMeta.lastSyncedModel } : {}),
+      ...(existingMeta?.lastSyncedEngine ? { lastSyncedEngine: existingMeta.lastSyncedEngine } : {}),
+      catalogSyncedAt: Date.now(),
+      catalogModelCount: totalModels
     }
   }
 }
@@ -458,6 +652,64 @@ export async function restoreHarnessConfigFile(
       path: configPath,
       action: 'cleared',
       message: 'Cleared local model overrides from Claude settings.'
+    }
+  }
+
+  if (canonicalId === 'pi' || canonicalId === 'omp') {
+    const json = await readJsonObject(configPath)
+    const providers = asObject(json.providers)
+    for (const key of Object.keys(providers)) {
+      if (key.startsWith('local-')) delete providers[key]
+    }
+    json.providers = providers
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: `Removed local Switchboard providers from ${path.basename(configPath)}.`
+    }
+  }
+
+  if (canonicalId === 'opencode' || canonicalId === 'opencode2') {
+    const json = await readJsonObject(configPath)
+    const provider = asObject(json.provider)
+    for (const key of Object.keys(provider)) {
+      if (key.startsWith('local-')) delete provider[key]
+    }
+    json.provider = provider
+    if (typeof json.model === 'string' && json.model.startsWith('local-')) {
+      delete json.model
+    }
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Removed local Switchboard providers from opencode.json.'
+    }
+  }
+
+  if (canonicalId === 'hermes') {
+    const json = await readJsonObject(configPath)
+    delete json.localProviders
+    delete json.localInference
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Removed local Switchboard providers from Hermes config.'
+    }
+  }
+
+  if (canonicalId === 'freehand') {
+    const json = await readJsonObject(configPath)
+    for (const k of ['provider', 'model', 'api_base', 'api_key_env', 'auth']) {
+      delete json[k]
+    }
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Cleared local model overrides from Freehand config.'
     }
   }
 

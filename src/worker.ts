@@ -8,40 +8,59 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
 import {
   inspectConfigFiles,
+  publishBotCatalogToConfigFile,
+  resolveConfigPath,
   restoreHarnessConfigFile,
   syncHarnessConfigFile,
+  type CatalogEngineEntry,
   type SyncMetadata
 } from './config-files'
-import { probeAllEngines, probeEngine, type FetchLike } from './engines'
+import { checkEngineReachable, probeAllEngines, probeEngine, type FetchLike } from './engines'
+import {
+  inspectAllHarnessInstalls,
+  installHarnessCli,
+  resolveScopedBinDirsForLaunch,
+  uninstallHarnessCli,
+  type RunCommandLike
+} from './harness-install'
 import { applyLaunchRoute } from './harnesses'
 import { resolveProviderAuth } from './provider-discovery'
 import {
   BUILT_IN_HARNESSES,
   DEFAULT_ENGINES,
+  DEFAULT_FALLBACK_POLICY,
   EMPTY_FAVORITES,
   EMPTY_HIDDEN,
   findHarnessDefinition,
+  modelFavoriteKey,
   normalizeBaseUrl,
   type EngineConfig,
   type EngineStatus,
+  type FallbackPolicy,
   type FavoritesState,
   type HarnessRoute,
   type HiddenState,
-  type PluginSnapshot
+  type OfflineFallbackMode,
+  type PluginSnapshot,
+  type RouteScope
 } from './types'
 
 const KEY_ENGINES = 'engines'
 const KEY_GLOBAL_ROUTES = 'globalRoutes'
+const KEY_REPO_ROUTES = 'repoRoutes'
 const KEY_WORKSPACE_ROUTES = 'workspaceRoutes'
 const KEY_SYNC_META = 'syncMeta'
 const KEY_ENGINE_CACHE = 'engineCache'
 const KEY_FAVORITES = 'favorites'
 const KEY_HIDDEN = 'hidden'
+const KEY_FALLBACK_POLICY = 'fallbackPolicy'
 
 interface WorkerDeps {
   fetchImpl?: FetchLike
   homeDir?: string
   overlayDir?: string
+  pathEnv?: string
+  runCommandImpl?: RunCommandLike
 }
 
 let testDeps: WorkerDeps | null = null
@@ -130,6 +149,94 @@ async function saveWorkspaceRoutes(
   routes: Record<string, Record<string, HarnessRoute>>
 ): Promise<void> {
   await orca.storage.set(KEY_WORKSPACE_ROUTES, toJsonValue(routes))
+}
+
+async function loadRepoRoutes(
+  orca: OrcaWorkerApi
+): Promise<Record<string, Record<string, HarnessRoute>>> {
+  const stored = await orca.storage.get(KEY_REPO_ROUTES)
+  if (!isRecord(stored)) return {}
+  return stored as unknown as Record<string, Record<string, HarnessRoute>>
+}
+
+async function saveRepoRoutes(
+  orca: OrcaWorkerApi,
+  routes: Record<string, Record<string, HarnessRoute>>
+): Promise<void> {
+  await orca.storage.set(KEY_REPO_ROUTES, toJsonValue(routes))
+}
+
+function normalizeFallbackMode(val: unknown): OfflineFallbackMode {
+  if (val === 'cloud' || val === 'backup-engine' || val === 'strict') return val
+  return DEFAULT_FALLBACK_POLICY.mode
+}
+
+async function loadFallbackPolicy(orca: OrcaWorkerApi): Promise<FallbackPolicy> {
+  let mode: OfflineFallbackMode = DEFAULT_FALLBACK_POLICY.mode
+  let timeoutMs = DEFAULT_FALLBACK_POLICY.timeoutMs
+  let backupEngineId = DEFAULT_FALLBACK_POLICY.backupEngineId
+  let backupModelId = DEFAULT_FALLBACK_POLICY.backupModelId
+
+  // Storage fallback is only consulted when orca.settings is unavailable (or failed to persist).
+  const stored = await orca.storage.get(KEY_FALLBACK_POLICY)
+  if (isRecord(stored)) {
+    if (typeof stored.mode === 'string') mode = normalizeFallbackMode(stored.mode)
+    if (typeof stored.timeoutMs === 'number' && stored.timeoutMs >= 150 && stored.timeoutMs <= 3000) {
+      timeoutMs = stored.timeoutMs
+    }
+    if (typeof stored.backupEngineId === 'string') backupEngineId = stored.backupEngineId.trim()
+    if (typeof stored.backupModelId === 'string') backupModelId = stored.backupModelId.trim()
+  }
+
+  // Orca native plugin settings take precedence whenever present so Settings UI edits are never shadowed.
+  try {
+    const sMode = await orca.settings.get('offlineFallbackMode')
+    if (sMode === 'strict' || sMode === 'cloud' || sMode === 'backup-engine') mode = sMode
+    const sTimeout = await orca.settings.get('offlineFallbackTimeoutMs')
+    if (typeof sTimeout === 'number' && sTimeout >= 150 && sTimeout <= 3000) timeoutMs = sTimeout
+    const sEngine = await orca.settings.get('offlineBackupEngineId')
+    if (typeof sEngine === 'string') backupEngineId = sEngine.trim()
+    const sModel = await orca.settings.get('offlineBackupModelId')
+    if (typeof sModel === 'string') backupModelId = sModel.trim()
+  } catch {
+    // Ignore when settings are unavailable in isolated tests; storage copy remains fallback.
+  }
+
+  return { mode, timeoutMs, backupEngineId, backupModelId }
+}
+
+async function saveFallbackPolicy(orca: OrcaWorkerApi, policy: FallbackPolicy): Promise<void> {
+  let savedToSettings = false
+  try {
+    await orca.settings.set('offlineFallbackMode', policy.mode)
+    await orca.settings.set('offlineFallbackTimeoutMs', policy.timeoutMs)
+    await orca.settings.set('offlineBackupEngineId', policy.backupEngineId)
+    await orca.settings.set('offlineBackupModelId', policy.backupModelId)
+    savedToSettings = true
+  } catch {
+    // Settings API unavailable or read-only in headless test; fall back to plugin storage.
+  }
+
+  if (savedToSettings) {
+    // Clear any legacy storage override so Orca Settings remains the single source of truth.
+    try {
+      await orca.storage.delete(KEY_FALLBACK_POLICY)
+    } catch {
+      // Ignore if key was absent.
+    }
+  } else {
+    await orca.storage.set(KEY_FALLBACK_POLICY, toJsonValue(policy))
+  }
+}
+
+async function getDefaultContextLength(orca: OrcaWorkerApi): Promise<number> {
+  try {
+    const val = await orca.settings.get('defaultContextLength')
+    if (typeof val === 'number' && val >= 4096 && val <= 1048576) return val
+  } catch {
+    // Fallback to default.
+  }
+  return 65536
 }
 
 async function loadSyncMeta(orca: OrcaWorkerApi): Promise<Record<string, SyncMetadata>> {
@@ -258,16 +365,62 @@ async function getAutoSyncSetting(orca: OrcaWorkerApi): Promise<boolean> {
   }
 }
 
+async function resolveRepoForWorkspace(
+  orca: OrcaWorkerApi,
+  workspaceId: string | null | undefined
+): Promise<{ repoId: string; repoName: string } | null> {
+  if (!workspaceId) return null
+
+  try {
+    if (orca.host.has('workspace.list')) {
+      const listRes = await orca.host.call('workspace.list')
+      const workspaces = listRes?.workspaces ?? []
+      const matched = workspaces.find(
+        (w) => w.id === workspaceId || (w.path && workspaceId.endsWith(`::${w.path}`))
+      )
+      if (matched?.projectId) {
+        return {
+          repoId: matched.projectId,
+          repoName: matched.project?.trim() || matched.projectId
+        }
+      }
+    }
+  } catch {
+    // workspace.list may be unavailable on older hosts or minimal test mocks.
+  }
+
+  // Fallback for Orca's `<repoId>::<worktreePath>` workspace key convention.
+  const sepIdx = workspaceId.indexOf('::')
+  if (sepIdx > 0) {
+    const repoId = workspaceId.slice(0, sepIdx)
+    let repoName = repoId
+    try {
+      if (orca.host.has('project.list')) {
+        const projRes = await orca.host.call('project.list')
+        const proj = projRes?.projects?.find((p) => p.id === repoId)
+        if (proj?.name) repoName = proj.name
+      }
+    } catch {
+      // Optional enrichment.
+    }
+    return { repoId, repoName }
+  }
+
+  return null
+}
+
 async function readFocusedWorkspace(
   orca: OrcaWorkerApi
 ): Promise<PluginSnapshot['focusedWorkspace']> {
   try {
     const ctx = await orca.host.call('workspace.readContext')
     if (ctx && ctx.workspaceId) {
+      const repo = await resolveRepoForWorkspace(orca, ctx.workspaceId)
       return {
         workspaceId: ctx.workspaceId,
         displayName: ctx.displayName,
-        branch: ctx.branch
+        branch: ctx.branch,
+        ...(repo ? { repoId: repo.repoId, repoName: repo.repoName } : {})
       }
     }
   } catch {
@@ -279,15 +432,23 @@ async function readFocusedWorkspace(
 function resolveEffectiveRoute(
   harnessId: string,
   workspaceId: string | null | undefined,
+  repoId: string | null | undefined,
   globalRoutes: Record<string, HarnessRoute>,
+  repoRoutes: Record<string, Record<string, HarnessRoute>>,
   workspaceRoutes: Record<string, Record<string, HarnessRoute>>
-): HarnessRoute | null {
+): { route: HarnessRoute; scope: RouteScope } | null {
   const def = findHarnessDefinition(harnessId)
   const canonicalId = def ? def.id : harnessId.trim().toLowerCase()
   if (workspaceId && workspaceRoutes[workspaceId]?.[canonicalId]) {
-    return workspaceRoutes[workspaceId][canonicalId]
+    return { route: workspaceRoutes[workspaceId][canonicalId], scope: 'workspace' }
   }
-  return globalRoutes[canonicalId] ?? null
+  if (repoId && repoRoutes[repoId]?.[canonicalId]) {
+    return { route: repoRoutes[repoId][canonicalId], scope: 'repo' }
+  }
+  if (globalRoutes[canonicalId]) {
+    return { route: globalRoutes[canonicalId], scope: 'global' }
+  }
+  return null
 }
 
 async function updateStatusBar(
@@ -295,27 +456,47 @@ async function updateStatusBar(
   snapshot: PluginSnapshot
 ): Promise<void> {
   const onlineEngines = snapshot.engines.filter((e) => e.online).length
-  const activeGlobal = Object.values(snapshot.globalRoutes).filter(
-    (r) => r.mode === 'local' && Boolean(r.modelId)
-  ).length
+  const activeScopesByHarness = new Map<string, RouteScope>()
+  for (const [id, r] of Object.entries(snapshot.globalRoutes)) {
+    if (r.mode === 'local' && Boolean(r.modelId)) activeScopesByHarness.set(id, 'global')
+  }
+  const repoId = snapshot.focusedWorkspace?.repoId
+  if (repoId) {
+    for (const [id, r] of Object.entries(snapshot.repoRoutes[repoId] ?? {})) {
+      if (r.mode === 'local' && Boolean(r.modelId)) activeScopesByHarness.set(id, 'repo')
+    }
+  }
   const wsId = snapshot.focusedWorkspace?.workspaceId
-  const activeWs = wsId
-    ? Object.values(snapshot.workspaceRoutes[wsId] ?? {}).filter(
-        (r) => r.mode === 'local' && Boolean(r.modelId)
-      ).length
-    : 0
-  const totalActive = activeGlobal + activeWs
+  if (wsId) {
+    for (const [id, r] of Object.entries(snapshot.workspaceRoutes[wsId] ?? {})) {
+      if (r.mode === 'local' && Boolean(r.modelId)) activeScopesByHarness.set(id, 'workspace')
+    }
+  }
+  const totalActive = activeScopesByHarness.size
+  const activeScopes = new Set(activeScopesByHarness.values())
+  const primaryScopeLabel = activeScopes.has('workspace')
+    ? 'Worktree'
+    : activeScopes.has('repo')
+      ? 'Repo'
+      : activeScopes.has('global')
+        ? 'Global'
+        : null
+  const scopeList = [
+    ...(activeScopes.has('workspace') ? ['Worktree'] : []),
+    ...(activeScopes.has('repo') ? ['Repo'] : []),
+    ...(activeScopes.has('global') ? ['Global'] : [])
+  ]
 
   const text =
     totalActive > 0
-      ? `Switchboard: ${totalActive} active`
+      ? `Switchboard: ${totalActive} active${primaryScopeLabel ? ` (${primaryScopeLabel})` : ''}`
       : onlineEngines > 0
         ? `Switchboard: ${onlineEngines} up`
         : 'Switchboard'
 
   const tooltip =
     totalActive > 0
-      ? `${totalActive} local harness route(s) active · ${onlineEngines} engine(s) online`
+      ? `${totalActive} local harness route(s) active [${scopeList.join(', ')}] · ${onlineEngines} engine(s) online`
       : `${onlineEngines} local inference engine(s) online · All harnesses using Cloud/Default`
 
   try {
@@ -342,16 +523,27 @@ async function buildSnapshot(
   orca: OrcaWorkerApi,
   options?: { probe?: boolean }
 ): Promise<PluginSnapshot> {
-  const [engines, globalRoutes, workspaceRoutes, syncMeta, favorites, hidden, focusedWorkspace] =
-    await Promise.all([
-      loadEngines(orca),
-      loadGlobalRoutes(orca),
-      loadWorkspaceRoutes(orca),
-      loadSyncMeta(orca),
-      loadFavorites(orca),
-      loadHidden(orca),
-      readFocusedWorkspace(orca)
-    ])
+  const [
+    engines,
+    globalRoutes,
+    repoRoutes,
+    workspaceRoutes,
+    syncMeta,
+    favorites,
+    hidden,
+    fallbackPolicy,
+    focusedWorkspace
+  ] = await Promise.all([
+    loadEngines(orca),
+    loadGlobalRoutes(orca),
+    loadRepoRoutes(orca),
+    loadWorkspaceRoutes(orca),
+    loadSyncMeta(orca),
+    loadFavorites(orca),
+    loadHidden(orca),
+    loadFallbackPolicy(orca),
+    readFocusedWorkspace(orca)
+  ])
 
   let statuses: EngineStatus[]
   let lastProbedAt: number | null
@@ -370,16 +562,29 @@ async function buildSnapshot(
     lastProbedAt = cached.lastProbedAt
   }
 
-  const configFiles = await inspectConfigFiles(syncMeta, getHomeDir(), BUILT_IN_HARNESSES)
+  const [configFiles, harnessInstalls] = await Promise.all([
+    inspectConfigFiles(syncMeta, getHomeDir(), BUILT_IN_HARNESSES),
+    inspectAllHarnessInstalls(
+      {
+        ...(focusedWorkspace?.repoId ? { repoId: focusedWorkspace.repoId } : {}),
+        ...(focusedWorkspace?.workspaceId ? { workspaceId: focusedWorkspace.workspaceId } : {})
+      },
+      { homeDir: getHomeDir(), pathEnv: testDeps?.pathEnv },
+      BUILT_IN_HARNESSES
+    )
+  ])
 
   const snapshot: PluginSnapshot = {
     engines: statuses,
     harnesses: BUILT_IN_HARNESSES.map((h) => ({ ...h })),
+    harnessInstalls,
     globalRoutes,
+    repoRoutes,
     workspaceRoutes,
     configFiles,
     favorites,
     hidden,
+    fallbackPolicy,
     focusedWorkspace,
     lastProbedAt
   }
@@ -388,44 +593,250 @@ async function buildSnapshot(
   return snapshot
 }
 
+async function publishLocalCatalogToBots(
+  orca: OrcaWorkerApi,
+  requestedHarnessIds?: string[]
+): Promise<{ harnesses: string[]; modelCount: number; errors: string[]; snapshot: PluginSnapshot }> {
+  const [engines, hidden, syncMeta, defaultContextLength] = await Promise.all([
+    loadEngines(orca),
+    loadHidden(orca),
+    loadSyncMeta(orca),
+    getDefaultContextLength(orca)
+  ])
+
+  let cached = await loadCachedStatuses(orca, engines)
+  const hasAnyModels = cached.statuses.some((s) => s.models.length > 0)
+  if (!hasAnyModels) {
+    const timeoutMs = await getProbeTimeout(orca)
+    const probed = await probeAllEngines(engines, timeoutMs, {
+      fetchImpl: testDeps?.fetchImpl,
+      homeDir: getHomeDir()
+    })
+    await saveCachedStatuses(orca, probed, Date.now())
+    cached = { statuses: probed, lastProbedAt: Date.now() }
+  }
+
+  const catalogEntries: CatalogEngineEntry[] = []
+  for (const status of cached.statuses) {
+    if (!status.engine.enabled) continue
+    if (hidden.engines.includes(status.engine.id)) continue
+    const visibleModels = status.models.filter(
+      (m) =>
+        !hidden.models.includes(modelFavoriteKey(status.engine.id, m.id)) &&
+        !hidden.models.includes(m.id)
+    )
+    if (visibleModels.length === 0) continue
+    const resolvedEngine = await withResolvedEngineAuth(status.engine)
+    catalogEntries.push({ engine: resolvedEngine, models: visibleModels })
+  }
+
+  const totalModels = catalogEntries.reduce((sum, e) => sum + e.models.length, 0)
+  if (totalModels === 0) {
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    return {
+      harnesses: [],
+      modelCount: 0,
+      errors: ['No local models discovered yet. Start an inference engine and refresh first.'],
+      snapshot
+    }
+  }
+
+  const defaultTargets = BUILT_IN_HARNESSES.filter((h) => h.supportsBotCatalog).map((h) => h.id)
+  const targetIds =
+    requestedHarnessIds && requestedHarnessIds.length > 0
+      ? requestedHarnessIds
+          .map((id) => findHarnessDefinition(id)?.id ?? id.trim().toLowerCase())
+          .filter((id) => findHarnessDefinition(id)?.supportsBotCatalog)
+      : defaultTargets
+
+  const publishedHarnesses: string[] = []
+  const errors: string[] = []
+  const writtenMetaByPath = new Map<string, SyncMetadata>()
+  const homeDir = getHomeDir()
+
+  for (const harnessId of targetIds) {
+    const configPath = resolveConfigPath(harnessId, homeDir)
+    const alreadyWritten = writtenMetaByPath.get(configPath)
+    if (alreadyWritten) {
+      // Shared config file (e.g. opencode & opencode2) — avoid double-writing the same file.
+      syncMeta[harnessId] = {
+        ...(syncMeta[harnessId] ?? {}),
+        catalogSyncedAt: alreadyWritten.catalogSyncedAt,
+        catalogModelCount: alreadyWritten.catalogModelCount
+      }
+      publishedHarnesses.push(harnessId)
+      continue
+    }
+    try {
+      const res = await publishBotCatalogToConfigFile(
+        harnessId,
+        catalogEntries,
+        defaultContextLength,
+        homeDir,
+        syncMeta[harnessId]
+      )
+      writtenMetaByPath.set(res.path, res.metadata)
+      syncMeta[harnessId] = res.metadata
+      publishedHarnesses.push(harnessId)
+    } catch (err) {
+      errors.push(`${harnessId}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  // Keep opencode and opencode2 sync metadata in sync when only one was explicitly targeted.
+  if (syncMeta.opencode?.catalogSyncedAt && !publishedHarnesses.includes('opencode2')) {
+    syncMeta.opencode2 = {
+      ...(syncMeta.opencode2 ?? {}),
+      catalogSyncedAt: syncMeta.opencode.catalogSyncedAt,
+      catalogModelCount: syncMeta.opencode.catalogModelCount
+    }
+  } else if (syncMeta.opencode2?.catalogSyncedAt && !publishedHarnesses.includes('opencode')) {
+    syncMeta.opencode = {
+      ...(syncMeta.opencode ?? {}),
+      catalogSyncedAt: syncMeta.opencode2.catalogSyncedAt,
+      catalogModelCount: syncMeta.opencode2.catalogModelCount
+    }
+  }
+
+  await saveSyncMeta(orca, syncMeta)
+  const snapshot = await buildSnapshot(orca, { probe: false })
+  broadcast(orca, snapshot)
+  return { harnesses: publishedHarnesses, modelCount: totalModels, errors, snapshot }
+}
+
 function broadcast(orca: OrcaWorkerApi, snapshot: PluginSnapshot): void {
   orca.panels.post('state.changed', toJsonValue(snapshot) as unknown as PluginSnapshot)
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
-  // 1. Intercept agent launches in Orca and apply active local routing cleanly.
-  orca.hooks.on('agent.launch.before', async (event, next) => {
-    const [engines, globalRoutes, workspaceRoutes] = await Promise.all([
-      loadEngines(orca),
-      loadGlobalRoutes(orca),
-      loadWorkspaceRoutes(orca)
-    ])
+function prependScopedPath(
+  env: Record<string, string>,
+  scopedBinDirs: readonly string[]
+): Record<string, string> {
+  if (scopedBinDirs.length === 0) return env
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const existingPath = env.PATH ?? process.env.PATH ?? ''
+  const nextPath = existingPath
+    ? `${scopedBinDirs.join(sep)}${sep}${existingPath}`
+    : scopedBinDirs.join(sep)
+  return { ...env, PATH: nextPath }
+}
 
-    const route = resolveEffectiveRoute(
+export default function activate(orca: OrcaWorkerApi): void {
+  // 1. Intercept agent launches in Orca and apply active local routing cleanly
+  //    (3-tier scope: Worktree -> Repo -> Global, plus optional health-aware offline fallback
+  //    and automatic PATH injection for Worktree/Repo-scoped harness installs).
+  orca.hooks.on('agent.launch.before', async (event, next) => {
+    const [engines, globalRoutes, repoRoutes, workspaceRoutes, fallbackPolicy, repoInfo] =
+      await Promise.all([
+        loadEngines(orca),
+        loadGlobalRoutes(orca),
+        loadRepoRoutes(orca),
+        loadWorkspaceRoutes(orca),
+        loadFallbackPolicy(orca),
+        resolveRepoForWorkspace(orca, event.workspaceId)
+      ])
+
+    const scopedBinDirs = await resolveScopedBinDirsForLaunch(
+      event.agent,
+      { workspaceId: event.workspaceId, repoId: repoInfo?.repoId },
+      getHomeDir()
+    )
+    const baseEnv = prependScopedPath(event.env, scopedBinDirs)
+
+    const resolved = resolveEffectiveRoute(
       event.agent,
       event.workspaceId,
+      repoInfo?.repoId,
       globalRoutes,
+      repoRoutes,
       workspaceRoutes
     )
-    if (!route || route.mode !== 'local' || !route.modelId) {
-      return next(event)
+    if (!resolved || resolved.route.mode !== 'local' || !resolved.route.modelId) {
+      return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
     }
 
-    const baseEngine = engines.find((e) => e.id === route.engineId)
+    let activeRoute = resolved.route
+    const baseEngine = engines.find((e) => e.id === activeRoute.engineId)
     if (!baseEngine) {
-      orca.log(`Skipping local route for ${event.agent}: engine '${route.engineId}' not found`)
-      return next(event)
+      orca.log(
+        `Skipping local route for ${event.agent}: engine '${activeRoute.engineId}' not found`
+      )
+      return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
     }
-    const engine = await withResolvedEngineAuth(baseEngine)
+    let engine = await withResolvedEngineAuth(baseEngine)
 
     const def = findHarnessDefinition(event.agent)
     const canonicalId = def ? def.id : event.agent.trim().toLowerCase()
+    const harnessLabel = def?.name ?? event.agent
+
+    // Health-aware pre-flight fallback when configured (cloud or backup-engine).
+    if (fallbackPolicy.mode !== 'strict') {
+      const reach = await checkEngineReachable(engine, fallbackPolicy.timeoutMs, {
+        fetchImpl: testDeps?.fetchImpl,
+        homeDir: getHomeDir()
+      })
+      if (!reach.online) {
+        if (
+          fallbackPolicy.mode === 'backup-engine' &&
+          fallbackPolicy.backupEngineId &&
+          fallbackPolicy.backupEngineId !== engine.id
+        ) {
+          const backupBase = engines.find((e) => e.id === fallbackPolicy.backupEngineId)
+          if (backupBase) {
+            const backupResolved = await withResolvedEngineAuth(backupBase)
+            const backupReach = await checkEngineReachable(
+              backupResolved,
+              fallbackPolicy.timeoutMs,
+              { fetchImpl: testDeps?.fetchImpl, homeDir: getHomeDir() }
+            )
+            if (backupReach.online) {
+              const backupModelId =
+                fallbackPolicy.backupModelId ||
+                backupReach.models[0]?.id ||
+                activeRoute.modelId
+              const msg = `${harnessLabel}: ${engine.name} offline — fell back to ${backupResolved.name} (${backupModelId}).`
+              orca.log(msg)
+              void orca.host
+                .call('notifications.show', { title: 'Harness Switchboard', body: msg })
+                .catch(() => {})
+              engine = backupResolved
+              activeRoute = {
+                ...activeRoute,
+                engineId: backupResolved.id,
+                modelId: backupModelId
+              }
+            } else {
+              const msg = `${harnessLabel}: ${engine.name} and backup ${backupResolved.name} offline — fell back to Cloud / Default.`
+              orca.log(msg)
+              void orca.host
+                .call('notifications.show', { title: 'Harness Switchboard', body: msg })
+                .catch(() => {})
+              return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
+            }
+          } else {
+            const msg = `${harnessLabel}: ${engine.name} offline (backup engine '${fallbackPolicy.backupEngineId}' not found) — fell back to Cloud / Default.`
+            orca.log(msg)
+            void orca.host
+              .call('notifications.show', { title: 'Harness Switchboard', body: msg })
+              .catch(() => {})
+            return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
+          }
+        } else {
+          const msg = `${harnessLabel}: ${engine.name} offline — fell back to Cloud / Default.`
+          orca.log(msg)
+          void orca.host
+            .call('notifications.show', { title: 'Harness Switchboard', body: msg })
+            .catch(() => {})
+          return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
+        }
+      }
+    }
 
     // Pi & OMP resolve custom provider IDs from their models.json file.
     // Ensure the provider entry exists before launch so `--model local-<engine>/<model>` works immediately.
     if (canonicalId === 'pi' || canonicalId === 'omp') {
       try {
-        await syncHarnessConfigFile(canonicalId, engine, route, getHomeDir())
+        await syncHarnessConfigFile(canonicalId, engine, activeRoute, getHomeDir())
       } catch (err) {
         orca.log(`Could not ensure ${canonicalId} models.json: ${String(err)}`)
       }
@@ -434,13 +845,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const patch = await applyLaunchRoute(
       event.agent,
       event.command,
-      event.env,
+      baseEnv,
       engine,
-      route,
+      activeRoute,
       { overlayDir: testDeps?.overlayDir }
     )
     orca.log(
-      `Routed ${event.agent} -> ${engine.name} (${route.modelId}) [${event.workspaceId ?? 'global'}]`
+      `Routed ${event.agent} -> ${engine.name} (${activeRoute.modelId}) [${resolved.scope}]`
     )
     return next({
       ...event,
@@ -542,7 +953,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   })
 
-  orca.panels.handle('routes.set', async ({ harnessId, scope, workspaceId, route }) => {
+  orca.panels.handle('routes.set', async ({ harnessId, scope, repoId, workspaceId, route }) => {
     const def = findHarnessDefinition(harnessId)
     const canonicalId = def ? def.id : harnessId.trim().toLowerCase()
 
@@ -567,6 +978,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         wsRoutes[workspaceId] = current
       }
       await saveWorkspaceRoutes(orca, wsRoutes)
+    } else if (scope === 'repo') {
+      if (!repoId) {
+        const err = new Error('repoId is required for repo-scoped routes') as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const rRoutes = await loadRepoRoutes(orca)
+      const current = { ...(rRoutes[repoId] ?? {}) }
+      if (!route) {
+        delete current[canonicalId]
+      } else {
+        current[canonicalId] = route
+      }
+      if (Object.keys(current).length === 0) {
+        delete rRoutes[repoId]
+      } else {
+        rRoutes[repoId] = current
+      }
+      await saveRepoRoutes(orca, rRoutes)
     } else {
       const globalRoutes = await loadGlobalRoutes(orca)
       if (!route || route.mode === 'cloud') {
@@ -591,7 +1023,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               route,
               getHomeDir()
             )
-            syncMeta[canonicalId] = metadata
+            syncMeta[canonicalId] = {
+              ...(syncMeta[canonicalId] ?? {}),
+              ...metadata
+            }
             await saveSyncMeta(orca, syncMeta)
           }
         } else {
@@ -613,9 +1048,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsRoutes = await loadWorkspaceRoutes(orca)
       delete wsRoutes[input.workspaceId]
       await saveWorkspaceRoutes(orca, wsRoutes)
+    } else if (scope === 'repo' && input?.repoId) {
+      const rRoutes = await loadRepoRoutes(orca)
+      delete rRoutes[input.repoId]
+      await saveRepoRoutes(orca, rRoutes)
     } else {
       await saveGlobalRoutes(orca, {})
     }
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    return snapshot
+  })
+
+  orca.panels.handle('fallback.set', async (input) => {
+    const current = await loadFallbackPolicy(orca)
+    const nextPolicy: FallbackPolicy = {
+      mode: input.mode ? normalizeFallbackMode(input.mode) : current.mode,
+      timeoutMs:
+        typeof input.timeoutMs === 'number' && input.timeoutMs >= 150 && input.timeoutMs <= 3000
+          ? Math.round(input.timeoutMs)
+          : current.timeoutMs,
+      backupEngineId:
+        typeof input.backupEngineId === 'string'
+          ? input.backupEngineId.trim()
+          : current.backupEngineId,
+      backupModelId:
+        typeof input.backupModelId === 'string'
+          ? input.backupModelId.trim()
+          : current.backupModelId
+    }
+    await saveFallbackPolicy(orca, nextPolicy)
     const snapshot = await buildSnapshot(orca, { probe: false })
     broadcast(orca, snapshot)
     return snapshot
@@ -669,17 +1131,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   })
 
-  orca.panels.handle('config.sync', async ({ harnessId, workspaceId }) => {
+  orca.panels.handle('config.sync', async ({ harnessId, workspaceId, repoId }) => {
     const def = findHarnessDefinition(harnessId)
     const canonicalId = def ? def.id : harnessId.trim().toLowerCase()
-    const [engines, globalRoutes, workspaceRoutes, syncMeta] = await Promise.all([
-      loadEngines(orca),
-      loadGlobalRoutes(orca),
-      loadWorkspaceRoutes(orca),
-      loadSyncMeta(orca)
-    ])
+    const [engines, globalRoutes, repoRoutes, workspaceRoutes, syncMeta, repoInfo] =
+      await Promise.all([
+        loadEngines(orca),
+        loadGlobalRoutes(orca),
+        loadRepoRoutes(orca),
+        loadWorkspaceRoutes(orca),
+        loadSyncMeta(orca),
+        repoId ? Promise.resolve({ repoId, repoName: repoId }) : resolveRepoForWorkspace(orca, workspaceId)
+      ])
 
-    const route = resolveEffectiveRoute(canonicalId, workspaceId, globalRoutes, workspaceRoutes)
+    const resolved = resolveEffectiveRoute(
+      canonicalId,
+      workspaceId,
+      repoId ?? repoInfo?.repoId,
+      globalRoutes,
+      repoRoutes,
+      workspaceRoutes
+    )
+    const route = resolved?.route ?? null
     if (!route || route.mode !== 'local' || !route.modelId) {
       const err = new Error(
         `No local model selected for ${def?.name ?? canonicalId}. Pick an engine and model first.`
@@ -702,7 +1175,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       route,
       getHomeDir()
     )
-    syncMeta[canonicalId] = metadata
+    syncMeta[canonicalId] = {
+      ...(syncMeta[canonicalId] ?? {}),
+      ...metadata
+    }
     await saveSyncMeta(orca, syncMeta)
 
     const snapshot = await buildSnapshot(orca, { probe: false })
@@ -713,9 +1189,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       path: filePath,
       exists: true,
       hasBackup: false,
-      lastSyncedAt: metadata.lastSyncedAt,
-      lastSyncedModel: metadata.lastSyncedModel,
-      lastSyncedEngine: metadata.lastSyncedEngine,
+      lastSyncedAt: metadata.lastSyncedAt ?? null,
+      lastSyncedModel: metadata.lastSyncedModel ?? null,
+      lastSyncedEngine: metadata.lastSyncedEngine ?? null,
       format: def?.configFormat ?? 'json'
     }
 
@@ -738,6 +1214,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const syncMeta = await loadSyncMeta(orca)
     const restored = await restoreHarnessConfigFile(canonicalId, getHomeDir())
     delete syncMeta[canonicalId]
+    // Clear sibling metadata for harnesses sharing the same config file (opencode <-> opencode2).
+    if (canonicalId === 'opencode') delete syncMeta.opencode2
+    if (canonicalId === 'opencode2') delete syncMeta.opencode
     await saveSyncMeta(orca, syncMeta)
 
     const snapshot = await buildSnapshot(orca, { probe: false })
@@ -786,7 +1265,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         const engine = await withResolvedEngineAuth(baseEngine)
         const { metadata } = await syncHarnessConfigFile(harnessId, engine, route, getHomeDir())
-        syncMeta[harnessId] = metadata
+        syncMeta[harnessId] = {
+          ...(syncMeta[harnessId] ?? {}),
+          ...metadata
+        }
         count += 1
       } catch (err) {
         errors.push(`${harnessId}: ${err instanceof Error ? err.message : String(err)}`)
@@ -822,6 +1304,128 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { count, errors, snapshot }
   })
 
+  orca.panels.handle('bots.publishCatalog', async (input) => {
+    return publishLocalCatalogToBots(orca, input?.harnessIds)
+  })
+
+  orca.panels.handle('harnesses.install', async ({ harnessId, scope, repoId, workspaceId }) => {
+    const def = findHarnessDefinition(harnessId)
+    if (!def) {
+      const err = new Error(`Unknown harness '${harnessId}'`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    const focused = await readFocusedWorkspace(orca)
+    const targetRepoId = repoId ?? focused?.repoId
+    const targetWsId = workspaceId ?? focused?.workspaceId
+
+    if (scope === 'repo' && def.install.supportsScopedInstall && !targetRepoId) {
+      const err = new Error('repoId is required for repository-scoped harness installation') as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+    if (scope === 'workspace' && def.install.supportsScopedInstall && !targetWsId) {
+      const err = new Error('workspaceId is required for worktree-scoped harness installation') as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    const res = await installHarnessCli(
+      def.id,
+      scope,
+      {
+        ...(targetRepoId ? { repoId: targetRepoId } : {}),
+        ...(targetWsId ? { workspaceId: targetWsId } : {})
+      },
+      {
+        homeDir: getHomeDir(),
+        pathEnv: testDeps?.pathEnv,
+        runCommandImpl: testDeps?.runCommandImpl
+      }
+    )
+
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    const status = snapshot.harnessInstalls[def.id]
+    void orca.host
+      .call('notifications.show', { title: 'Harness Switchboard', body: res.message })
+      .catch(() => {})
+
+    return {
+      ok: true,
+      harnessId: def.id,
+      scope: res.effectiveScope,
+      command: res.command,
+      message: res.message,
+      status,
+      snapshot
+    }
+  })
+
+  orca.panels.handle('harnesses.uninstall', async ({ harnessId, scope, repoId, workspaceId }) => {
+    const def = findHarnessDefinition(harnessId)
+    if (!def) {
+      const err = new Error(`Unknown harness '${harnessId}'`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    const focused = await readFocusedWorkspace(orca)
+    const targetRepoId = repoId ?? focused?.repoId
+    const targetWsId = workspaceId ?? focused?.workspaceId
+
+    if (scope === 'repo' && !targetRepoId) {
+      const err = new Error('No active repository selected to uninstall from.') as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+    if (scope === 'workspace' && !targetWsId) {
+      const err = new Error('No active worktree selected to uninstall from.') as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    const res = await uninstallHarnessCli(
+      def.id,
+      scope,
+      {
+        ...(targetRepoId ? { repoId: targetRepoId } : {}),
+        ...(targetWsId ? { workspaceId: targetWsId } : {})
+      },
+      {
+        homeDir: getHomeDir(),
+        pathEnv: testDeps?.pathEnv,
+        runCommandImpl: testDeps?.runCommandImpl
+      }
+    )
+
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    const status = snapshot.harnessInstalls[def.id]
+    void orca.host
+      .call('notifications.show', { title: 'Harness Switchboard', body: res.message })
+      .catch(() => {})
+
+    return {
+      ok: true,
+      harnessId: def.id,
+      scope: res.effectiveScope,
+      command: res.command,
+      message: res.message,
+      status,
+      snapshot
+    }
+  })
+
   // 3. Command palette actions
   orca.commands.register('harness-switchboard.refresh', async () => {
     const snapshot = await buildSnapshot(orca, { probe: true })
@@ -846,7 +1450,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!baseEngine) continue
       const engine = await withResolvedEngineAuth(baseEngine)
       const { metadata } = await syncHarnessConfigFile(harnessId, engine, route, getHomeDir())
-      syncMeta[harnessId] = metadata
+      syncMeta[harnessId] = {
+        ...(syncMeta[harnessId] ?? {}),
+        ...metadata
+      }
       synced += 1
     }
     await saveSyncMeta(orca, syncMeta)
@@ -857,6 +1464,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? `Synced ${synced} harness config file(s) with backups.`
         : 'No active local harness routes to sync.'
     void orca.host.call('notifications.show', { title: 'Harness Switchboard', body: msg }).catch(() => {})
+    return msg
+  })
+
+  orca.commands.register('harness-switchboard.publishBotCatalog', async () => {
+    const res = await publishLocalCatalogToBots(orca)
+    const msg =
+      res.harnesses.length > 0
+        ? `Published ${res.modelCount} local model(s) to ${res.harnesses.length} Bot/Chat harness registry files.`
+        : res.errors[0] || 'No local models available to publish.'
+    void orca.host
+      .call('notifications.show', { title: 'Harness Switchboard', body: msg })
+      .catch(() => {})
     return msg
   })
 

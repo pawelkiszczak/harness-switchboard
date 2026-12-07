@@ -48,6 +48,30 @@ export type HarnessApiPreference = 'anthropic' | 'openai' | 'both'
 
 export type ConfigFormat = 'json' | 'toml' | 'yaml'
 
+export type HarnessInstallStrategy = 'npm' | 'python' | 'script'
+
+export interface HarnessInstallSpec {
+  bins: string[]
+  strategy: HarnessInstallStrategy
+  packageName?: string
+  scriptUrl?: string
+  scriptEnv?: Record<string, string>
+  supportsScopedInstall: boolean
+}
+
+export interface HarnessInstallStatus {
+  harnessId: string
+  installed: boolean
+  resolvedScope: RouteScope | null
+  binaryPath: string | null
+  globalInstalled: boolean
+  repoInstalled: boolean
+  workspaceInstalled: boolean
+  supportsScopedInstall: boolean
+  globalCommand: string
+  scopedCommand: string | null
+}
+
 export interface HarnessDefinition {
   id: string
   name: string
@@ -57,10 +81,29 @@ export interface HarnessDefinition {
   configFormat: ConfigFormat
   supportsLaunchHook: boolean
   supportsFileSync: boolean
+  supportsBots: boolean
+  supportsBotCatalog: boolean
+  install: HarnessInstallSpec
   notes: string
 }
 
 export type RouteMode = 'cloud' | 'local'
+export type RouteScope = 'global' | 'repo' | 'workspace'
+export type OfflineFallbackMode = 'strict' | 'cloud' | 'backup-engine'
+
+export interface FallbackPolicy {
+  mode: OfflineFallbackMode
+  timeoutMs: number
+  backupEngineId: string
+  backupModelId: string
+}
+
+export const DEFAULT_FALLBACK_POLICY: FallbackPolicy = {
+  mode: 'strict',
+  timeoutMs: 450,
+  backupEngineId: '',
+  backupModelId: ''
+}
 
 export interface HarnessRoute {
   mode: RouteMode
@@ -79,6 +122,8 @@ export interface ConfigFileStatus {
   lastSyncedAt: number | null
   lastSyncedModel: string | null
   lastSyncedEngine: string | null
+  catalogSyncedAt?: number | null
+  catalogModelCount?: number | null
   format: ConfigFormat
   error?: string
 }
@@ -111,19 +156,26 @@ export function modelFavoriteKey(engineId: string, modelId: string): string {
   return `${engineId}::${modelId}`
 }
 
+export interface FocusedWorkspace {
+  workspaceId: string
+  displayName: string
+  branch: string
+  repoId?: string
+  repoName?: string
+}
+
 export interface PluginSnapshot {
   engines: EngineStatus[]
   harnesses: HarnessDefinition[]
+  harnessInstalls: Record<string, HarnessInstallStatus>
   globalRoutes: Record<string, HarnessRoute>
+  repoRoutes: Record<string, Record<string, HarnessRoute>>
   workspaceRoutes: Record<string, Record<string, HarnessRoute>>
   configFiles: ConfigFileStatus[]
   favorites: FavoritesState
   hidden: HiddenState
-  focusedWorkspace: {
-    workspaceId: string
-    displayName: string
-    branch: string
-  } | null
+  fallbackPolicy: FallbackPolicy
+  focusedWorkspace: FocusedWorkspace | null
   lastProbedAt: number | null
 }
 
@@ -196,7 +248,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Uses Anthropic /v1/messages endpoint (oMLX, LM Studio, Ollama, llama.cpp).'
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['claude'],
+      strategy: 'npm',
+      packageName: '@anthropic-ai/claude-code',
+      supportsScopedInstall: true
+    },
+    notes: 'Uses Anthropic /v1/messages endpoint (oMLX, LM Studio, Ollama, llama.cpp). Sync file to route Orca Bots & Native Chat.'
   },
   {
     id: 'codex',
@@ -207,7 +267,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'toml',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Injects -c model_provider overrides on launch or syncs [model_providers.local_models].'
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['codex'],
+      strategy: 'npm',
+      packageName: '@openai/codex',
+      supportsScopedInstall: true
+    },
+    notes: 'Injects -c model_provider overrides on launch or registers [model_providers.local_*] in ~/.codex/config.toml.'
   },
   {
     id: 'opencode',
@@ -218,7 +286,34 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Uses isolated OPENCODE_CONFIG overlay on launch or syncs ~/.config/opencode/opencode.json.'
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['opencode'],
+      strategy: 'npm',
+      packageName: 'opencode-ai',
+      supportsScopedInstall: true
+    },
+    notes: 'Uses isolated OPENCODE_CONFIG overlay on launch or publishes local providers into ~/.config/opencode/opencode.json for Bots & Chat.'
+  },
+  {
+    id: 'opencode2',
+    name: 'OpenCode 2',
+    aliases: ['opencode-2', 'open-code-2'],
+    apiPreference: 'openai',
+    configPathLabel: '~/.config/opencode/opencode.json',
+    configFormat: 'json',
+    supportsLaunchHook: true,
+    supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['opencode2', 'opencode'],
+      strategy: 'npm',
+      packageName: 'opencode-ai',
+      supportsScopedInstall: true
+    },
+    notes: 'OpenCode v2 runtime (Orca Bots & Native Chat). Uses OPENCODE_CONFIG overlay in terminals or publishes local providers into ~/.config/opencode/opencode.json.'
   },
   {
     id: 'gemini',
@@ -229,6 +324,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: false,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['gemini'],
+      strategy: 'npm',
+      packageName: '@google/gemini-cli',
+      supportsScopedInstall: true
+    },
     notes: 'Passes local endpoint env vars + --model and optionally updates ~/.gemini/settings.json.'
   },
   {
@@ -240,7 +343,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Registers local provider in ~/.pi/agent/models.json and passes --model <engine>/<model>.'
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['pi'],
+      strategy: 'npm',
+      packageName: '@mariozechner/pi-coding-agent',
+      supportsScopedInstall: true
+    },
+    notes: 'Registers local providers in ~/.pi/agent/models.json (visible in Orca Bots & Native Chat pickers) and passes --model <engine>/<model>.'
   },
   {
     id: 'omp',
@@ -251,7 +362,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Registers local provider in ~/.omp/agent/models.json and passes --model <engine>/<model>.'
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['omp'],
+      strategy: 'npm',
+      packageName: '@oh-my-pi/pi-coding-agent',
+      supportsScopedInstall: true
+    },
+    notes: 'Registers local providers in ~/.omp/agent/models.json (visible in Orca Bots & Native Chat pickers) and passes --model <engine>/<model>.'
   },
   {
     id: 'cline',
@@ -262,7 +381,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Syncs OpenAI-compatible local provider settings for Cline CLI / extension state.'
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['cline'],
+      strategy: 'npm',
+      packageName: 'cline',
+      supportsScopedInstall: true
+    },
+    notes: 'Syncs OpenAI-compatible local provider settings for Cline CLI, Orca Bots, and extension state.'
   },
   {
     id: 'aider',
@@ -273,6 +400,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'yaml',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: false,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['aider'],
+      strategy: 'python',
+      packageName: 'aider-chat',
+      supportsScopedInstall: true
+    },
     notes: 'Sets OPENAI_API_BASE + --model openai/<model> or syncs ~/.aider.conf.yml.'
   },
   {
@@ -284,6 +419,15 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'yaml',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['goose'],
+      strategy: 'script',
+      scriptUrl: 'https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh',
+      scriptEnv: { CONFIGURE: 'false' },
+      supportsScopedInstall: false
+    },
     notes: 'Sets GOOSE_PROVIDER=openai, OPENAI_HOST, and GOOSE_MODEL.'
   },
   {
@@ -295,6 +439,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['qwen'],
+      strategy: 'npm',
+      packageName: '@qwen-code/qwen-code',
+      supportsScopedInstall: true
+    },
     notes: 'Sets OPENAI_BASE_URL + OPENAI_MODEL or syncs ~/.qwen/settings.json.'
   },
   {
@@ -306,6 +458,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['cursor-agent', 'agent'],
+      strategy: 'script',
+      scriptUrl: 'https://cursor.com/install',
+      supportsScopedInstall: false
+    },
     notes: 'Routes CLI launches via OpenAI-compatible env vars and --model.'
   },
   {
@@ -317,6 +477,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: false,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['amp'],
+      strategy: 'npm',
+      packageName: '@sourcegraph/amp',
+      supportsScopedInstall: true
+    },
     notes: 'Injects OpenAI & Anthropic base URL env vars on launch.'
   },
   {
@@ -328,6 +496,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['droid'],
+      strategy: 'script',
+      scriptUrl: 'https://app.factory.ai/cli',
+      supportsScopedInstall: false
+    },
     notes: 'Injects local endpoint env vars and --model on launch.'
   },
   {
@@ -339,6 +515,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['kilocode', 'kilo'],
+      strategy: 'npm',
+      packageName: '@kilocode/cli',
+      supportsScopedInstall: true
+    },
     notes: 'Injects local OpenAI-compatible env vars or syncs Kilo CLI config.'
   },
   {
@@ -350,6 +534,14 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'toml',
     supportsLaunchHook: true,
     supportsFileSync: true,
+    supportsBots: true,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['kimi'],
+      strategy: 'script',
+      scriptUrl: 'https://code.kimi.com/kimi-code/install.sh',
+      supportsScopedInstall: false
+    },
     notes: 'Injects OpenAI-compatible env vars and --model on launch.'
   },
   {
@@ -361,7 +553,34 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
     configFormat: 'json',
     supportsLaunchHook: true,
     supportsFileSync: true,
-    notes: 'Injects OpenAI-compatible env vars or syncs Hermes JSON config.'
+    supportsBots: true,
+    supportsBotCatalog: true,
+    install: {
+      bins: ['hermes'],
+      strategy: 'script',
+      scriptUrl: 'https://hermes-agent.nousresearch.com/install.sh',
+      supportsScopedInstall: false
+    },
+    notes: 'Injects OpenAI-compatible env vars or publishes local providers into ~/.hermes/config.json for Bots.'
+  },
+  {
+    id: 'freehand',
+    name: 'Freehand',
+    aliases: ['freehand-ai', 'microsoft-freehand'],
+    apiPreference: 'both',
+    configPathLabel: '~/.freehand/config.json',
+    configFormat: 'json',
+    supportsLaunchHook: true,
+    supportsFileSync: true,
+    supportsBots: false,
+    supportsBotCatalog: false,
+    install: {
+      bins: ['freehand'],
+      strategy: 'python',
+      packageName: 'freehand-ai',
+      supportsScopedInstall: true
+    },
+    notes: 'Microsoft Research Freehand. Injects --provider openai-chat --api-base --model --api-key-env on launch or syncs ~/.freehand/config.json.'
   }
 ]
 

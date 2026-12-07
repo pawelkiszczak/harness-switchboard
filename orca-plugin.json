@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "harness-switchboard",
   "name": "Harness Switchboard",
-  "version": "0.1.1",
-  "description": "Route local inference engines (oMLX, Ollama, LM Studio, llama.cpp, vLLM, MLX) into any coding agent harness from Orca's right sidebar.",
+  "version": "0.2.0",
+  "description": "Route local inference engines (oMLX, Ollama, LM Studio, llama.cpp, vLLM, MLX) into 18 coding agent harnesses (including Freehand), Orca Bots, and Native Chat from Orca's right sidebar.",
   "author": {
     "name": "pawelkiszczak",
     "url": "https://github.com/pawelkiszczak"
@@ -47,6 +47,10 @@
         "title": "Harness Switchboard: Sync Active Harnesses to Config Files"
       },
       {
+        "id": "harness-switchboard.publishBotCatalog",
+        "title": "Harness Switchboard: Publish Local Models to Orca Bots & Native Chat"
+      },
+      {
         "id": "harness-switchboard.resetAll",
         "title": "Harness Switchboard: Switch All Harnesses to Cloud / Default"
       }
@@ -85,6 +89,37 @@
         "description": "Automatically write harness config files (~/.claude/settings.json, ~/.codex/config.toml, etc.) whenever you update a global harness route. Backups are created automatically.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "offlineFallbackMode",
+        "title": "Offline Engine Fallback",
+        "description": "What agent.launch.before should do when a harness's configured local engine is unreachable: strict (always inject local route), cloud (fall back to Cloud/Default), or backup-engine (fall back to a backup local engine).",
+        "type": "string",
+        "enum": ["strict", "cloud", "backup-engine"],
+        "default": "strict"
+      },
+      {
+        "key": "offlineFallbackTimeoutMs",
+        "title": "Offline Pre-flight Check Timeout (ms)",
+        "description": "Maximum time spent checking if the target local engine is reachable before launching an agent when offline fallback is enabled.",
+        "type": "integer",
+        "default": 450,
+        "minimum": 150,
+        "maximum": 3000
+      },
+      {
+        "key": "offlineBackupEngineId",
+        "title": "Backup Fallback Engine ID",
+        "description": "Engine ID (e.g. ollama, lmstudio, omlx) used when Offline Engine Fallback is set to backup-engine.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "offlineBackupModelId",
+        "title": "Backup Fallback Model ID (optional)",
+        "description": "Optional model ID for the backup engine. Leave blank to reuse the route's model or pick the backup engine's first live model.",
+        "type": "string",
+        "default": ""
       }
     ]
   },

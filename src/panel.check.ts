@@ -1,6 +1,47 @@
 // Scenarios rendered by `orca plugin check` and `orca plugin shot --scenario <name>`.
 import { defineCheck } from 'orca/testing'
-import { BUILT_IN_HARNESSES, DEFAULT_ENGINES, type PluginSnapshot } from './types'
+import {
+  BUILT_IN_HARNESSES,
+  DEFAULT_ENGINES,
+  DEFAULT_FALLBACK_POLICY,
+  type HarnessInstallStatus,
+  type PluginSnapshot
+} from './types'
+
+const sampleInstalls: Record<string, HarnessInstallStatus> = Object.fromEntries(
+  BUILT_IN_HARNESSES.map((h) => {
+    const isGlobal = ['claude', 'codex', 'opencode', 'opencode2', 'pi'].includes(h.id)
+    const isRepo = h.id === 'freehand'
+    return [
+      h.id,
+      {
+        harnessId: h.id,
+        installed: isGlobal || isRepo,
+        resolvedScope: isRepo ? 'repo' : isGlobal ? 'global' : null,
+        binaryPath: isRepo
+          ? '~/.orca-switchboard/tools/repos/repo-1/freehand/.venv/bin/freehand'
+          : isGlobal
+            ? `/usr/local/bin/${h.install.bins[0]}`
+            : null,
+        globalInstalled: isGlobal,
+        repoInstalled: isRepo,
+        workspaceInstalled: false,
+        supportsScopedInstall: h.install.supportsScopedInstall,
+        globalCommand:
+          h.install.strategy === 'npm'
+            ? `npm install -g ${h.install.packageName}`
+            : h.install.strategy === 'python'
+              ? `uv tool install ${h.install.packageName}`
+              : `curl -fsSL ${h.install.scriptUrl} | bash`,
+        scopedCommand: h.install.supportsScopedInstall
+          ? h.install.strategy === 'npm'
+            ? `npm install --prefix ~/.orca-switchboard/tools/<scope>/${h.id} ${h.install.packageName}`
+            : `uv venv && uv pip install ${h.install.packageName}`
+          : null
+      }
+    ]
+  })
+)
 
 const RECENT_TS = Date.now() - 45_000
 
@@ -59,6 +100,7 @@ const sampleSnapshot: PluginSnapshot = {
     checkedAt: RECENT_TS
   })),
   harnesses: BUILT_IN_HARNESSES.map((h) => ({ ...h })),
+  harnessInstalls: sampleInstalls,
   globalRoutes: {
     claude: {
       mode: 'local',
@@ -73,16 +115,27 @@ const sampleSnapshot: PluginSnapshot = {
       contextLength: 65536
     }
   },
+  repoRoutes: {
+    'repo-1': {
+      opencode2: {
+        mode: 'local',
+        engineId: 'omlx',
+        modelId: 'Qwen3.6-35B-A3B-oQ8e-mtp',
+        contextLength: 131072
+      }
+    }
+  },
   workspaceRoutes: {},
   configFiles: BUILT_IN_HARNESSES.map((h) => ({
     harnessId: h.id,
     harnessName: h.name,
     path: h.configPathLabel,
-    exists: ['claude', 'codex', 'opencode', 'pi', 'qwen'].includes(h.id),
-    hasBackup: h.id === 'claude',
+    exists: ['claude', 'codex', 'opencode', 'opencode2', 'pi', 'qwen'].includes(h.id),
+    hasBackup: h.id === 'claude' || h.id === 'pi',
     lastSyncedAt: h.id === 'claude' ? RECENT_TS : null,
     lastSyncedModel: h.id === 'claude' ? 'Qwen3.6-35B-A3B-oQ8e-mtp' : null,
     lastSyncedEngine: h.id === 'claude' ? 'oMLX' : null,
+    ...(h.id === 'pi' ? { catalogSyncedAt: RECENT_TS, catalogModelCount: 6 } : {}),
     format: h.configFormat
   })),
   favorites: {
@@ -95,10 +148,16 @@ const sampleSnapshot: PluginSnapshot = {
     engines: [],
     models: ['omlx::Nemotron-3.5-Transcribe-30B-A4B-EA-8bit']
   },
+  fallbackPolicy: {
+    ...DEFAULT_FALLBACK_POLICY,
+    mode: 'cloud'
+  },
   focusedWorkspace: {
     workspaceId: 'repo-1::/tmp/demo',
     displayName: 'feat/local-routing',
-    branch: 'feat/local-routing'
+    branch: 'feat/local-routing',
+    repoId: 'repo-1',
+    repoName: 'harness-switchboard'
   },
   lastProbedAt: RECENT_TS
 }

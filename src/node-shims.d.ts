@@ -23,11 +23,30 @@ declare module 'node:fs/promises' {
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
   export function access(path: string): Promise<void>
-  export function stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean; mtimeMs: number }>
+  export function stat(
+    path: string
+  ): Promise<{ isFile(): boolean; isDirectory(): boolean; mtimeMs: number; mode: number }>
+  export function chmod(path: string, mode: number): Promise<void>
   export function readdir(
     path: string,
     options: { withFileTypes: true }
   ): Promise<Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+}
+
+declare module 'node:child_process' {
+  export interface ExecFileOptions {
+    cwd?: string
+    env?: Record<string, string | undefined>
+    timeout?: number
+    maxBuffer?: number
+  }
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: ExecFileOptions,
+    callback: (error: (Error & { code?: number | string }) | null, stdout: string, stderr: string) => void
+  ): void
 }
 
 declare const process: {
