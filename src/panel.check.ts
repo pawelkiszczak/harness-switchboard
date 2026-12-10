@@ -4,14 +4,29 @@ import {
   BUILT_IN_HARNESSES,
   DEFAULT_ENGINES,
   DEFAULT_FALLBACK_POLICY,
+  EMPTY_BRIDGE_STATUS,
+  type EngineConfig,
   type HarnessInstallStatus,
   type PluginSnapshot
 } from './types'
+
+function sanitizeEngineConfig(engine: EngineConfig): EngineConfig {
+  return {
+    id: engine.id,
+    name: engine.name,
+    kind: engine.kind,
+    baseUrl: engine.baseUrl,
+    apiSupport: engine.apiSupport,
+    enabled: engine.enabled,
+    ...(engine.builtIn ? { builtIn: true } : {})
+  }
+}
 
 const sampleInstalls: Record<string, HarnessInstallStatus> = Object.fromEntries(
   BUILT_IN_HARNESSES.map((h) => {
     const isGlobal = ['claude', 'codex', 'opencode', 'opencode2', 'pi'].includes(h.id)
     const isRepo = h.id === 'freehand'
+    const pin = h.install.pinnedVersion ?? null
     return [
       h.id,
       {
@@ -27,16 +42,17 @@ const sampleInstalls: Record<string, HarnessInstallStatus> = Object.fromEntries(
         repoInstalled: isRepo,
         workspaceInstalled: false,
         supportsScopedInstall: h.install.supportsScopedInstall,
+        pinnedVersion: pin,
         globalCommand:
           h.install.strategy === 'npm'
-            ? `npm install -g ${h.install.packageName}`
+            ? `npm install -g ${h.install.packageName}${pin ? `@${pin}` : ''}`
             : h.install.strategy === 'python'
-              ? `uv tool install ${h.install.packageName}`
+              ? `uv tool install ${h.install.packageName}${pin ? `==${pin}` : ''}`
               : `curl -fsSL ${h.install.scriptUrl} | bash`,
         scopedCommand: h.install.supportsScopedInstall
           ? h.install.strategy === 'npm'
-            ? `npm install --prefix ~/.orca-switchboard/tools/<scope>/${h.id} ${h.install.packageName}`
-            : `uv venv && uv pip install ${h.install.packageName}`
+            ? `npm install --prefix ~/.orca-switchboard/tools/<scope>/${h.id} ${h.install.packageName}${pin ? `@${pin}` : ''}`
+            : `uv venv && uv pip install ${h.install.packageName}${pin ? `==${pin}` : ''}`
           : null
       }
     ]
@@ -47,9 +63,11 @@ const RECENT_TS = Date.now() - 45_000
 
 const sampleSnapshot: PluginSnapshot = {
   engines: DEFAULT_ENGINES.map((engine) => ({
-    engine,
+    engine: sanitizeEngineConfig(engine),
     online: engine.id === 'omlx' || engine.id === 'ollama',
     ...(engine.id === 'omlx' ? { authSource: 'local-config' as const } : {}),
+    ...(engine.id === 'ollama' ? { vramUsedBytes: 19_800_000_000 } : {}),
+    ...(['ollama', 'lmstudio', 'omlx'].includes(engine.kind) ? { supportsLifecycle: true } : {}),
     latencyMs: engine.id === 'omlx' ? 9 : engine.id === 'ollama' ? 14 : null,
     models:
       engine.id === 'omlx'
@@ -93,6 +111,7 @@ const sampleSnapshot: PluginSnapshot = {
                 label: 'qwen3-coder:30b (loaded)',
                 contextLength: 65536,
                 loaded: true,
+                vramBytes: 19_800_000_000,
                 source: 'live'
               }
             ]
@@ -106,7 +125,8 @@ const sampleSnapshot: PluginSnapshot = {
       mode: 'local',
       engineId: 'omlx',
       modelId: 'Qwen3.6-35B-A3B-oQ8e-mtp',
-      contextLength: 131072
+      contextLength: 131072,
+      reasoningEffort: 'high'
     },
     codex: {
       mode: 'local',
@@ -126,6 +146,23 @@ const sampleSnapshot: PluginSnapshot = {
     }
   },
   workspaceRoutes: {},
+  presets: [
+    {
+      id: 'preset-fast-local',
+      name: 'Fast Local',
+      routes: {
+        claude: {
+          mode: 'local',
+          engineId: 'omlx',
+          modelId: 'Qwen3.6-35B-A3B-oQ8e-mtp',
+          contextLength: 131072
+        }
+      },
+      createdAt: RECENT_TS,
+      updatedAt: RECENT_TS
+    }
+  ],
+  bridge: EMPTY_BRIDGE_STATUS,
   configFiles: BUILT_IN_HARNESSES.map((h) => ({
     harnessId: h.id,
     harnessName: h.name,
@@ -165,7 +202,7 @@ const sampleSnapshot: PluginSnapshot = {
 const authRequiredSnapshot: PluginSnapshot = {
   ...sampleSnapshot,
   engines: DEFAULT_ENGINES.map((engine) => ({
-    engine,
+    engine: sanitizeEngineConfig(engine),
     online: engine.id === 'omlx',
     ...(engine.id === 'omlx' ? { authRequired: true, modelCountHint: 13 } : {}),
     latencyMs: engine.id === 'omlx' ? 7 : null,
@@ -181,7 +218,7 @@ const authRequiredSnapshot: PluginSnapshot = {
 const offlineSnapshot: PluginSnapshot = {
   ...sampleSnapshot,
   engines: DEFAULT_ENGINES.map((engine) => ({
-    engine,
+    engine: sanitizeEngineConfig(engine),
     online: false,
     latencyMs: null,
     models: [],

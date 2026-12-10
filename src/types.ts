@@ -18,7 +18,10 @@ export interface EngineConfig {
   kind: EngineKind
   baseUrl: string
   apiSupport: EngineApiSupport
+  /** Only populated in worker memory at runtime; never persisted in plain storage or sent to panels. */
   apiKey?: string
+  /** True when an encrypted API key is stored in Orca's OS keyring (`orca.secrets`). */
+  hasSecretKey?: boolean
   enabled: boolean
   builtIn?: boolean
 }
@@ -29,6 +32,7 @@ export interface DiscoveredModel {
   ownedBy?: string
   contextLength?: number
   loaded?: boolean
+  vramBytes?: number
   source?: 'live' | 'disk'
 }
 
@@ -36,11 +40,26 @@ export interface EngineStatus {
   engine: EngineConfig
   online: boolean
   authRequired?: boolean
-  authSource?: 'configured' | 'local-config'
+  authSource?: 'secret' | 'configured' | 'local-config'
   latencyMs: number | null
   models: DiscoveredModel[]
   modelCountHint?: number
+  vramUsedBytes?: number
+  supportsLifecycle?: boolean
   error?: string
+  checkedAt: number
+}
+
+export interface SmokeTestResult {
+  ok: boolean
+  engineId: string
+  modelId: string
+  latencyMs: number | null
+  openaiOk?: boolean
+  openaiStatus?: number
+  anthropicOk?: boolean
+  anthropicStatus?: number
+  message: string
   checkedAt: number
 }
 
@@ -54,6 +73,7 @@ export interface HarnessInstallSpec {
   bins: string[]
   strategy: HarnessInstallStrategy
   packageName?: string
+  pinnedVersion?: string
   scriptUrl?: string
   scriptEnv?: Record<string, string>
   supportsScopedInstall: boolean
@@ -68,6 +88,7 @@ export interface HarnessInstallStatus {
   repoInstalled: boolean
   workspaceInstalled: boolean
   supportsScopedInstall: boolean
+  pinnedVersion: string | null
   globalCommand: string
   scopedCommand: string | null
 }
@@ -105,12 +126,48 @@ export const DEFAULT_FALLBACK_POLICY: FallbackPolicy = {
   backupModelId: ''
 }
 
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max'
+
 export interface HarnessRoute {
   mode: RouteMode
   engineId: string
   modelId: string
   contextLength: number
   syncToFile?: boolean
+  reasoningEffort?: ReasoningEffort
+  extraArgs?: string
+  extraEnv?: Record<string, string>
+}
+
+export interface SwitchboardPreset {
+  id: string
+  name: string
+  routes: Record<string, HarnessRoute>
+  fallbackPolicy?: FallbackPolicy
+  createdAt: number
+  updatedAt: number
+}
+
+export interface BridgeStatus {
+  enabled: boolean
+  running: boolean
+  url: string | null
+  targetEngineId: string | null
+  targetEngineName: string | null
+  requestCount: number
+  lastLatencyMs: number | null
+  lastError: string | null
+}
+
+export const EMPTY_BRIDGE_STATUS: BridgeStatus = {
+  enabled: false,
+  running: false,
+  url: null,
+  targetEngineId: null,
+  targetEngineName: null,
+  requestCount: 0,
+  lastLatencyMs: null,
+  lastError: null
 }
 
 export interface ConfigFileStatus {
@@ -171,6 +228,8 @@ export interface PluginSnapshot {
   globalRoutes: Record<string, HarnessRoute>
   repoRoutes: Record<string, Record<string, HarnessRoute>>
   workspaceRoutes: Record<string, Record<string, HarnessRoute>>
+  presets: SwitchboardPreset[]
+  bridge: BridgeStatus
   configFiles: ConfigFileStatus[]
   favorites: FavoritesState
   hidden: HiddenState
@@ -254,6 +313,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['claude'],
       strategy: 'npm',
       packageName: '@anthropic-ai/claude-code',
+      pinnedVersion: '2.1.337',
       supportsScopedInstall: true
     },
     notes: 'Uses Anthropic /v1/messages endpoint (oMLX, LM Studio, Ollama, llama.cpp). Sync file to route Orca Bots & Native Chat.'
@@ -273,6 +333,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['codex'],
       strategy: 'npm',
       packageName: '@openai/codex',
+      pinnedVersion: '0.175.0',
       supportsScopedInstall: true
     },
     notes: 'Injects -c model_provider overrides on launch or registers [model_providers.local_*] in ~/.codex/config.toml.'
@@ -292,6 +353,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['opencode'],
       strategy: 'npm',
       packageName: 'opencode-ai',
+      pinnedVersion: '1.19.6',
       supportsScopedInstall: true
     },
     notes: 'Uses isolated OPENCODE_CONFIG overlay on launch or publishes local providers into ~/.config/opencode/opencode.json for Bots & Chat.'
@@ -311,6 +373,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['opencode2', 'opencode'],
       strategy: 'npm',
       packageName: 'opencode-ai',
+      pinnedVersion: '1.19.6',
       supportsScopedInstall: true
     },
     notes: 'OpenCode v2 runtime (Orca Bots & Native Chat). Uses OPENCODE_CONFIG overlay in terminals or publishes local providers into ~/.config/opencode/opencode.json.'
@@ -330,6 +393,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['gemini'],
       strategy: 'npm',
       packageName: '@google/gemini-cli',
+      pinnedVersion: '0.73.0',
       supportsScopedInstall: true
     },
     notes: 'Passes local endpoint env vars + --model and optionally updates ~/.gemini/settings.json.'
@@ -349,6 +413,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['pi'],
       strategy: 'npm',
       packageName: '@mariozechner/pi-coding-agent',
+      pinnedVersion: '0.73.1',
       supportsScopedInstall: true
     },
     notes: 'Registers local providers in ~/.pi/agent/models.json (visible in Orca Bots & Native Chat pickers) and passes --model <engine>/<model>.'
@@ -368,6 +433,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['omp'],
       strategy: 'npm',
       packageName: '@oh-my-pi/pi-coding-agent',
+      pinnedVersion: '19.4.9',
       supportsScopedInstall: true
     },
     notes: 'Registers local providers in ~/.omp/agent/models.json (visible in Orca Bots & Native Chat pickers) and passes --model <engine>/<model>.'
@@ -387,6 +453,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['cline'],
       strategy: 'npm',
       packageName: 'cline',
+      pinnedVersion: '3.0.76',
       supportsScopedInstall: true
     },
     notes: 'Syncs OpenAI-compatible local provider settings for Cline CLI, Orca Bots, and extension state.'
@@ -406,6 +473,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['aider'],
       strategy: 'python',
       packageName: 'aider-chat',
+      pinnedVersion: '0.86.2',
       supportsScopedInstall: true
     },
     notes: 'Sets OPENAI_API_BASE + --model openai/<model> or syncs ~/.aider.conf.yml.'
@@ -445,6 +513,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['qwen'],
       strategy: 'npm',
       packageName: '@qwen-code/qwen-code',
+      pinnedVersion: '0.29.8',
       supportsScopedInstall: true
     },
     notes: 'Sets OPENAI_BASE_URL + OPENAI_MODEL or syncs ~/.qwen/settings.json.'
@@ -483,6 +552,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['amp'],
       strategy: 'npm',
       packageName: '@sourcegraph/amp',
+      pinnedVersion: '0.0.1796817645-g356eb0',
       supportsScopedInstall: true
     },
     notes: 'Injects OpenAI & Anthropic base URL env vars on launch.'
@@ -521,6 +591,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['kilocode', 'kilo'],
       strategy: 'npm',
       packageName: '@kilocode/cli',
+      pinnedVersion: '7.8.40',
       supportsScopedInstall: true
     },
     notes: 'Injects local OpenAI-compatible env vars or syncs Kilo CLI config.'
@@ -578,6 +649,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessDefinition[] = [
       bins: ['freehand'],
       strategy: 'python',
       packageName: 'freehand-ai',
+      pinnedVersion: '0.1.5',
       supportsScopedInstall: true
     },
     notes: 'Microsoft Research Freehand. Injects --provider openai-chat --api-base --model --api-key-env on launch or syncs ~/.freehand/config.json.'

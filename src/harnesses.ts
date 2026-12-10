@@ -30,6 +30,36 @@ function appendArgs(command: string, args: string[]): string {
   return `${command.trim()} ${args.join(' ')}`
 }
 
+/** Tokenize user-provided extra CLI flags respecting single and double quotes (no shell eval). */
+export function tokenizeExtraArgs(raw: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        current += raw[++i]
+      } else {
+        current += ch
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current)
+        current = ''
+      }
+    } else {
+      current += ch
+    }
+  }
+  if (current) tokens.push(current)
+  return tokens
+}
+
 async function writeOpenCodeOverlay(
   engine: EngineConfig,
   route: HarnessRoute,
@@ -39,7 +69,6 @@ async function writeOpenCodeOverlay(
   const safeId = engine.id.replace(/[^a-zA-Z0-9_-]/g, '_')
   const filePath = path.join(overlayDir, `opencode-${safeId}.json`)
   const providerId = `local-${safeId}`
-  const apiKey = engine.apiKey || engine.kind || 'local'
 
   const overlay = {
     $schema: 'https://opencode.ai/config.json',
@@ -49,7 +78,7 @@ async function writeOpenCodeOverlay(
         name: `${engine.name} (Local)`,
         options: {
           baseURL: openAiBaseUrl(engine.baseUrl),
-          apiKey
+          apiKey: '{env:OPENAI_API_KEY}'
         },
         models: {
           [route.modelId]: {
@@ -65,7 +94,11 @@ async function writeOpenCodeOverlay(
     model: `${providerId}/${route.modelId}`
   }
 
-  await fs.writeFile(filePath, `${JSON.stringify(overlay, null, 2)}\n`, 'utf8')
+  await fs.writeFile(filePath, `${JSON.stringify(overlay, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(filePath, 0o600)
   return filePath
 }
 
@@ -97,6 +130,9 @@ export async function applyLaunchRoute(
       nextEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = route.modelId
       nextEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS = ctxStr
       nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER = '0'
+      if (route.reasoningEffort) {
+        nextEnv.CLAUDE_CODE_EFFORT_LEVEL = route.reasoningEffort
+      }
       if (!hasFlag(nextCommand, /(?:^|\s)(?:--model|-m)(?:\s|=)/)) {
         nextCommand = appendArgs(nextCommand, ['--model', shellQuote(route.modelId)])
       }
@@ -122,6 +158,9 @@ export async function applyLaunchRoute(
           shellQuote(`model_providers.${providerKey}.wire_api="chat"`)
         )
       }
+      if (route.reasoningEffort && !hasFlag(nextCommand, /(?:^|\s)-c\s+model_reasoning_effort=/)) {
+        extraArgs.push('-c', shellQuote(`model_reasoning_effort="${route.reasoningEffort}"`))
+      }
       if (!hasFlag(nextCommand, /(?:^|\s)(?:--model|-m)(?:\s|=)/)) {
         extraArgs.push('-m', shellQuote(route.modelId))
       }
@@ -136,6 +175,9 @@ export async function applyLaunchRoute(
       nextEnv.OPENCODE_CONFIG = overlayPath
       nextEnv.OPENAI_BASE_URL = v1Url
       nextEnv.OPENAI_API_KEY = token
+      if (route.reasoningEffort) {
+        nextEnv.OPENCODE_REASONING_EFFORT = route.reasoningEffort
+      }
       break
     }
 
@@ -147,6 +189,9 @@ export async function applyLaunchRoute(
       const modelArg = `${providerId}/${route.modelId}`
       if (!hasFlag(nextCommand, /(?:^|\s)(?:--model|-m)(?:\s|=)/)) {
         nextCommand = appendArgs(nextCommand, ['--model', shellQuote(modelArg)])
+      }
+      if (route.reasoningEffort && !hasFlag(nextCommand, /(?:^|\s)--thinking(?:\s|=)/)) {
+        nextCommand = appendArgs(nextCommand, ['--thinking', route.reasoningEffort])
       }
       break
     }
@@ -215,6 +260,9 @@ export async function applyLaunchRoute(
       if (!hasFlag(nextCommand, /(?:^|\s)(?:--model|-m)(?:\s|=)/)) {
         extraArgs.push('--model', shellQuote(route.modelId))
       }
+      if (route.reasoningEffort && !hasFlag(nextCommand, /(?:^|\s)--effort(?:\s|=)/)) {
+        extraArgs.push('--effort', route.reasoningEffort)
+      }
       nextCommand = appendArgs(nextCommand, extraArgs)
       break
     }
@@ -238,6 +286,24 @@ export async function applyLaunchRoute(
         nextCommand = appendArgs(nextCommand, ['--model', shellQuote(route.modelId)])
       }
       break
+    }
+  }
+
+  if (engine.kind === 'ollama' && route.contextLength > 0) {
+    nextEnv.OLLAMA_NUM_CTX = ctxStr
+  }
+
+  // Apply optional per-route extra CLI flags and custom environment variables.
+  if (route.extraArgs?.trim()) {
+    const parsedArgs = tokenizeExtraArgs(route.extraArgs).map(shellQuote)
+    nextCommand = appendArgs(nextCommand, parsedArgs)
+  }
+  if (route.extraEnv) {
+    for (const [k, v] of Object.entries(route.extraEnv)) {
+      const key = k.trim()
+      if (key && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        nextEnv[key] = v
+      }
     }
   }
 

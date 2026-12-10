@@ -6,6 +6,7 @@
 import * as os from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
+import { AnthropicOpenAiBridge, type BridgeUpstreamTarget } from './anthropic-bridge'
 import {
   inspectConfigFiles,
   publishBotCatalogToConfigFile,
@@ -15,12 +16,20 @@ import {
   type CatalogEngineEntry,
   type SyncMetadata
 } from './config-files'
-import { checkEngineReachable, probeAllEngines, probeEngine, type FetchLike } from './engines'
+import {
+  checkEngineReachable,
+  loadEngineModel,
+  probeAllEngines,
+  probeEngine,
+  smokeTestEngine,
+  unloadEngineModel,
+  type FetchLike
+} from './engines'
 import {
   inspectAllHarnessInstalls,
-  installHarnessCli,
+  installScopedHarnessCli,
   resolveScopedBinDirsForLaunch,
-  uninstallHarnessCli,
+  uninstallScopedHarnessCli,
   type RunCommandLike
 } from './harness-install'
 import { applyLaunchRoute } from './harnesses'
@@ -29,11 +38,13 @@ import {
   BUILT_IN_HARNESSES,
   DEFAULT_ENGINES,
   DEFAULT_FALLBACK_POLICY,
+  EMPTY_BRIDGE_STATUS,
   EMPTY_FAVORITES,
   EMPTY_HIDDEN,
   findHarnessDefinition,
   modelFavoriteKey,
   normalizeBaseUrl,
+  type BridgeStatus,
   type EngineConfig,
   type EngineStatus,
   type FallbackPolicy,
@@ -42,18 +53,22 @@ import {
   type HiddenState,
   type OfflineFallbackMode,
   type PluginSnapshot,
-  type RouteScope
+  type RouteScope,
+  type SwitchboardPreset
 } from './types'
 
 const KEY_ENGINES = 'engines'
 const KEY_GLOBAL_ROUTES = 'globalRoutes'
 const KEY_REPO_ROUTES = 'repoRoutes'
 const KEY_WORKSPACE_ROUTES = 'workspaceRoutes'
+const KEY_PRESETS = 'presets'
 const KEY_SYNC_META = 'syncMeta'
 const KEY_ENGINE_CACHE = 'engineCache'
 const KEY_FAVORITES = 'favorites'
 const KEY_HIDDEN = 'hidden'
 const KEY_FALLBACK_POLICY = 'fallbackPolicy'
+const SECRET_ENGINE_KEY_PREFIX = 'engine-api-key:'
+const BUILTIN_PLACEHOLDER_KEYS = new Set(['ollama', 'lm-studio'])
 
 interface WorkerDeps {
   fetchImpl?: FetchLike
@@ -81,46 +96,147 @@ function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue
 }
 
+async function loadEngineSecret(orca: OrcaWorkerApi, engineId: string): Promise<string | null> {
+  try {
+    const val = await orca.secrets.get(`${SECRET_ENGINE_KEY_PREFIX}${engineId}`)
+    return typeof val === 'string' && val.trim() ? val.trim() : null
+  } catch {
+    return null
+  }
+}
+
+async function saveEngineSecret(
+  orca: OrcaWorkerApi,
+  engineId: string,
+  apiKey: string | null
+): Promise<void> {
+  const keyName = `${SECRET_ENGINE_KEY_PREFIX}${engineId}`
+  if (!apiKey || !apiKey.trim()) {
+    try {
+      await orca.secrets.delete(keyName)
+    } catch {
+      // Ignore if secret was absent or unavailable.
+    }
+    return
+  }
+  await orca.secrets.set(keyName, apiKey.trim())
+}
+
+function sanitizeEngineForPublic(engine: EngineConfig, hasSecretKey: boolean): EngineConfig {
+  const clean: EngineConfig = {
+    id: engine.id,
+    name: engine.name,
+    kind: engine.kind,
+    baseUrl: normalizeBaseUrl(engine.baseUrl),
+    apiSupport: engine.apiSupport,
+    enabled: engine.enabled,
+    ...(engine.builtIn ? { builtIn: true } : {}),
+    ...(hasSecretKey ? { hasSecretKey: true } : {})
+  }
+  return clean
+}
+
+function sanitizeStatusesForPublic(
+  statuses: readonly EngineStatus[],
+  secretEngineIds: ReadonlySet<string>
+): EngineStatus[] {
+  return statuses.map((s) => {
+    const hasSecret = secretEngineIds.has(s.engine.id) || Boolean(s.engine.hasSecretKey)
+    return {
+      ...s,
+      engine: sanitizeEngineForPublic(s.engine, hasSecret),
+      ...(hasSecret ? { authSource: 'secret' as const } : {})
+    }
+  })
+}
+
 async function loadEngines(orca: OrcaWorkerApi): Promise<EngineConfig[]> {
   const stored = await orca.storage.get(KEY_ENGINES)
+  let rawEngines: EngineConfig[]
+  let needsPlaintextMigration = false
+
   if (!Array.isArray(stored) || stored.length === 0) {
-    return DEFAULT_ENGINES.map((e) => ({ ...e }))
-  }
-  const byId = new Map<string, EngineConfig>()
-  for (const preset of DEFAULT_ENGINES) {
-    byId.set(preset.id, { ...preset })
-  }
-  const result: EngineConfig[] = []
-  const seen = new Set<string>()
-  for (const item of stored) {
-    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.baseUrl !== 'string') continue
-    const preset = byId.get(item.id)
-    const engine: EngineConfig = {
-      id: item.id,
-      name: typeof item.name === 'string' ? item.name : preset?.name ?? item.id,
-      kind: (typeof item.kind === 'string' ? item.kind : preset?.kind ?? 'custom') as EngineConfig['kind'],
-      baseUrl: normalizeBaseUrl(item.baseUrl),
-      apiSupport: (typeof item.apiSupport === 'string'
-        ? item.apiSupport
-        : preset?.apiSupport ?? 'openai') as EngineConfig['apiSupport'],
-      apiKey: typeof item.apiKey === 'string' ? item.apiKey : preset?.apiKey,
-      enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
-      builtIn: preset ? true : Boolean(item.builtIn)
+    rawEngines = DEFAULT_ENGINES.map((e) => sanitizeEngineForPublic(e, false))
+  } else {
+    const byId = new Map<string, EngineConfig>()
+    for (const preset of DEFAULT_ENGINES) {
+      byId.set(preset.id, { ...preset })
     }
-    result.push(engine)
-    seen.add(engine.id)
-  }
-  // Ensure any newly introduced built-in presets appear too.
-  for (const preset of DEFAULT_ENGINES) {
-    if (!seen.has(preset.id)) {
-      result.push({ ...preset })
+    rawEngines = []
+    const seen = new Set<string>()
+    for (const item of stored) {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.baseUrl !== 'string') continue
+      const preset = byId.get(item.id)
+      // Migrate any legacy plaintext apiKey stored in v0.1/v0.2 into orca.secrets.
+      if (
+        typeof item.apiKey === 'string' &&
+        item.apiKey.trim() &&
+        !BUILTIN_PLACEHOLDER_KEYS.has(item.apiKey.trim())
+      ) {
+        try {
+          await saveEngineSecret(orca, item.id, item.apiKey.trim())
+          needsPlaintextMigration = true
+        } catch {
+          // If OS keyring unavailable, still avoid keeping plaintext in snapshot.
+        }
+      } else if (typeof item.apiKey === 'string') {
+        needsPlaintextMigration = true
+      }
+      const engine: EngineConfig = {
+        id: item.id,
+        name: typeof item.name === 'string' ? item.name : preset?.name ?? item.id,
+        kind: (typeof item.kind === 'string' ? item.kind : preset?.kind ?? 'custom') as EngineConfig['kind'],
+        baseUrl: normalizeBaseUrl(item.baseUrl),
+        apiSupport: (typeof item.apiSupport === 'string'
+          ? item.apiSupport
+          : preset?.apiSupport ?? 'openai') as EngineConfig['apiSupport'],
+        enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+        ...(preset || item.builtIn ? { builtIn: true } : {})
+      }
+      rawEngines.push(engine)
+      seen.add(engine.id)
+    }
+    for (const preset of DEFAULT_ENGINES) {
+      if (!seen.has(preset.id)) {
+        rawEngines.push(sanitizeEngineForPublic(preset, false))
+      }
     }
   }
-  return result
+
+  const withSecretFlags = await Promise.all(
+    rawEngines.map(async (e) => {
+      const secret = await loadEngineSecret(orca, e.id)
+      return sanitizeEngineForPublic(e, Boolean(secret))
+    })
+  )
+
+  if (needsPlaintextMigration) {
+    await saveEngines(orca, withSecretFlags)
+  }
+
+  return withSecretFlags
 }
 
 async function saveEngines(orca: OrcaWorkerApi, engines: EngineConfig[]): Promise<void> {
-  await orca.storage.set(KEY_ENGINES, toJsonValue(engines))
+  // Never persist plaintext apiKey into orca.storage.
+  const sanitized = engines.map((e) => sanitizeEngineForPublic(e, Boolean(e.hasSecretKey)))
+  await orca.storage.set(KEY_ENGINES, toJsonValue(sanitized))
+}
+
+async function loadPresets(orca: OrcaWorkerApi): Promise<SwitchboardPreset[]> {
+  const stored = await orca.storage.get(KEY_PRESETS)
+  if (!Array.isArray(stored)) return []
+  return stored.filter(
+    (item): item is SwitchboardPreset =>
+      isRecord(item) &&
+      typeof item.id === 'string' &&
+      typeof item.name === 'string' &&
+      isRecord(item.routes)
+  ) as unknown as SwitchboardPreset[]
+}
+
+async function savePresets(orca: OrcaWorkerApi, presets: SwitchboardPreset[]): Promise<void> {
+  await orca.storage.set(KEY_PRESETS, toJsonValue(presets))
 }
 
 async function loadGlobalRoutes(orca: OrcaWorkerApi): Promise<Record<string, HarnessRoute>> {
@@ -511,12 +627,72 @@ async function updateStatusBar(
   }
 }
 
-async function withResolvedEngineAuth(engine: EngineConfig): Promise<EngineConfig> {
-  const auth = await resolveProviderAuth(engine, getHomeDir())
-  if (auth.apiKey && auth.apiKey !== engine.apiKey) {
-    return { ...engine, apiKey: auth.apiKey }
+async function withSecretOnlyAuth(
+  orca: OrcaWorkerApi,
+  engine: EngineConfig
+): Promise<EngineConfig> {
+  const secretKey = await loadEngineSecret(orca, engine.id)
+  if (secretKey) {
+    return { ...engine, apiKey: secretKey, hasSecretKey: true }
   }
   return engine
+}
+
+async function withResolvedEngineAuth(
+  orca: OrcaWorkerApi,
+  engine: EngineConfig
+): Promise<EngineConfig> {
+  const secretKey = await loadEngineSecret(orca, engine.id)
+  if (secretKey) {
+    return { ...engine, apiKey: secretKey, hasSecretKey: true }
+  }
+  const auth = await resolveProviderAuth(engine, getHomeDir())
+  if (auth.apiKey) {
+    return { ...engine, apiKey: auth.apiKey }
+  }
+  const builtInDefault = DEFAULT_ENGINES.find((d) => d.id === engine.id)?.apiKey
+  if (builtInDefault) {
+    return { ...engine, apiKey: builtInDefault }
+  }
+  return engine
+}
+
+let activeBridge: AnthropicOpenAiBridge | null = null
+
+function getCurrentBridgeStatus(): BridgeStatus {
+  return activeBridge ? activeBridge.getStatus() : { ...EMPTY_BRIDGE_STATUS }
+}
+
+async function buildBridgeTargets(
+  orca: OrcaWorkerApi,
+  primaryBase: EngineConfig,
+  engines: readonly EngineConfig[],
+  fallbackPolicy: FallbackPolicy
+): Promise<BridgeUpstreamTarget[]> {
+  const primaryResolved = await withResolvedEngineAuth(orca, primaryBase)
+  const targets: BridgeUpstreamTarget[] = [
+    { engine: primaryResolved, apiKey: primaryResolved.apiKey }
+  ]
+  if (
+    fallbackPolicy.mode === 'backup-engine' &&
+    fallbackPolicy.backupEngineId &&
+    fallbackPolicy.backupEngineId !== primaryBase.id
+  ) {
+    const backupBase = engines.find(
+      (e) => e.id === fallbackPolicy.backupEngineId && e.enabled && e.apiSupport !== 'anthropic'
+    )
+    if (backupBase) {
+      const backupResolved = await withResolvedEngineAuth(orca, backupBase)
+      targets.push({
+        engine: backupResolved,
+        apiKey: backupResolved.apiKey,
+        ...(fallbackPolicy.backupModelId.trim()
+          ? { model: fallbackPolicy.backupModelId.trim() }
+          : {})
+      })
+    }
+  }
+  return targets
 }
 
 async function buildSnapshot(
@@ -528,6 +704,7 @@ async function buildSnapshot(
     globalRoutes,
     repoRoutes,
     workspaceRoutes,
+    presets,
     syncMeta,
     favorites,
     hidden,
@@ -538,6 +715,7 @@ async function buildSnapshot(
     loadGlobalRoutes(orca),
     loadRepoRoutes(orca),
     loadWorkspaceRoutes(orca),
+    loadPresets(orca),
     loadSyncMeta(orca),
     loadFavorites(orca),
     loadHidden(orca),
@@ -545,20 +723,25 @@ async function buildSnapshot(
     readFocusedWorkspace(orca)
   ])
 
+  const secretEngineIds = new Set(engines.filter((e) => e.hasSecretKey).map((e) => e.id))
   let statuses: EngineStatus[]
   let lastProbedAt: number | null
 
   if (options?.probe) {
     const timeoutMs = await getProbeTimeout(orca)
-    statuses = await probeAllEngines(engines, timeoutMs, {
+    const enginesWithAuth = await Promise.all(
+      engines.map((e) => withSecretOnlyAuth(orca, e))
+    )
+    const rawStatuses = await probeAllEngines(enginesWithAuth, timeoutMs, {
       fetchImpl: testDeps?.fetchImpl,
       homeDir: getHomeDir()
     })
+    statuses = sanitizeStatusesForPublic(rawStatuses, secretEngineIds)
     lastProbedAt = Date.now()
     await saveCachedStatuses(orca, statuses, lastProbedAt)
   } else {
     const cached = await loadCachedStatuses(orca, engines)
-    statuses = cached.statuses
+    statuses = sanitizeStatusesForPublic(cached.statuses, secretEngineIds)
     lastProbedAt = cached.lastProbedAt
   }
 
@@ -581,6 +764,8 @@ async function buildSnapshot(
     globalRoutes,
     repoRoutes,
     workspaceRoutes,
+    presets,
+    bridge: getCurrentBridgeStatus(),
     configFiles,
     favorites,
     hidden,
@@ -608,12 +793,17 @@ async function publishLocalCatalogToBots(
   const hasAnyModels = cached.statuses.some((s) => s.models.length > 0)
   if (!hasAnyModels) {
     const timeoutMs = await getProbeTimeout(orca)
-    const probed = await probeAllEngines(engines, timeoutMs, {
+    const enginesWithAuth = await Promise.all(
+      engines.map((e) => withSecretOnlyAuth(orca, e))
+    )
+    const probed = await probeAllEngines(enginesWithAuth, timeoutMs, {
       fetchImpl: testDeps?.fetchImpl,
       homeDir: getHomeDir()
     })
-    await saveCachedStatuses(orca, probed, Date.now())
-    cached = { statuses: probed, lastProbedAt: Date.now() }
+    const secretIds = new Set(engines.filter((e) => e.hasSecretKey).map((e) => e.id))
+    const safeProbed = sanitizeStatusesForPublic(probed, secretIds)
+    await saveCachedStatuses(orca, safeProbed, Date.now())
+    cached = { statuses: safeProbed, lastProbedAt: Date.now() }
   }
 
   const catalogEntries: CatalogEngineEntry[] = []
@@ -626,7 +816,7 @@ async function publishLocalCatalogToBots(
         !hidden.models.includes(m.id)
     )
     if (visibleModels.length === 0) continue
-    const resolvedEngine = await withResolvedEngineAuth(status.engine)
+    const resolvedEngine = await withResolvedEngineAuth(orca, status.engine)
     catalogEntries.push({ engine: resolvedEngine, models: visibleModels })
   }
 
@@ -721,10 +911,30 @@ function prependScopedPath(
   return { ...env, PATH: nextPath }
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default function activate(orca: OrcaWorkerApi): { dispose(): void } {
+  const bridge = new AnthropicOpenAiBridge()
+  activeBridge = bridge
+
+  async function syncActiveBridgeTargets(orcaInstance: OrcaWorkerApi): Promise<void> {
+    const status = bridge.getStatus()
+    if (!status.running) return
+    const [engines, fallbackPolicy] = await Promise.all([
+      loadEngines(orcaInstance),
+      loadFallbackPolicy(orcaInstance)
+    ])
+    const targetId = status.targetEngineId
+    const primaryBase = targetId ? engines.find((e) => e.id === targetId) : undefined
+    if (!primaryBase || !primaryBase.enabled || primaryBase.apiSupport === 'anthropic') {
+      await bridge.stop()
+      return
+    }
+    const targets = await buildBridgeTargets(orcaInstance, primaryBase, engines, fallbackPolicy)
+    await bridge.start(targets)
+  }
+
   // 1. Intercept agent launches in Orca and apply active local routing cleanly
-  //    (3-tier scope: Worktree -> Repo -> Global, plus optional health-aware offline fallback
-  //    and automatic PATH injection for Worktree/Repo-scoped harness installs).
+  //    (3-tier scope: Worktree -> Repo -> Global, optional health-aware offline fallback,
+  //    opt-in localhost Anthropic<->OpenAI bridge for Claude Code, and scoped PATH injection).
   orca.hooks.on('agent.launch.before', async (event, next) => {
     const [engines, globalRoutes, repoRoutes, workspaceRoutes, fallbackPolicy, repoInfo] =
       await Promise.all([
@@ -763,7 +973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       return scopedBinDirs.length > 0 ? next({ ...event, env: baseEnv }) : next(event)
     }
-    let engine = await withResolvedEngineAuth(baseEngine)
+    let engine = await withResolvedEngineAuth(orca, baseEngine)
 
     const def = findHarnessDefinition(event.agent)
     const canonicalId = def ? def.id : event.agent.trim().toLowerCase()
@@ -771,7 +981,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Health-aware pre-flight fallback when configured (cloud or backup-engine).
     if (fallbackPolicy.mode !== 'strict') {
-      const reach = await checkEngineReachable(engine, fallbackPolicy.timeoutMs, {
+      const probeBudgetMs = Math.min(
+        fallbackPolicy.timeoutMs,
+        fallbackPolicy.mode === 'backup-engine' ? 750 : 1400
+      )
+      const reach = await checkEngineReachable(engine, probeBudgetMs, {
         fetchImpl: testDeps?.fetchImpl,
         homeDir: getHomeDir()
       })
@@ -783,10 +997,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         ) {
           const backupBase = engines.find((e) => e.id === fallbackPolicy.backupEngineId)
           if (backupBase) {
-            const backupResolved = await withResolvedEngineAuth(backupBase)
+            const backupResolved = await withResolvedEngineAuth(orca, backupBase)
             const backupReach = await checkEngineReachable(
               backupResolved,
-              fallbackPolicy.timeoutMs,
+              probeBudgetMs,
               { fetchImpl: testDeps?.fetchImpl, homeDir: getHomeDir() }
             )
             if (backupReach.online) {
@@ -832,13 +1046,34 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    // Pi & OMP resolve custom provider IDs from their models.json file.
-    // Ensure the provider entry exists before launch so `--model local-<engine>/<model>` works immediately.
-    if (canonicalId === 'pi' || canonicalId === 'omp') {
+    // If opt-in localhost Anthropic<->OpenAI bridge is running for this engine, route Claude Code through it.
+    const bridgeStatus = bridge.getStatus()
+    if (
+      canonicalId === 'claude' &&
+      bridgeStatus.running &&
+      bridgeStatus.url &&
+      bridgeStatus.targetEngineId === engine.id
+    ) {
+      engine = {
+        ...engine,
+        baseUrl: bridgeStatus.url,
+        apiSupport: 'anthropic'
+      }
+    }
+
+    // Respect autoSyncConfigFiles (default false): never implicitly write ~/.pi/agent/models.json
+    // or ~/.omp/agent/models.json during launch unless the user explicitly opted in.
+    if ((canonicalId === 'pi' || canonicalId === 'omp') && (await getAutoSyncSetting(orca))) {
       try {
-        await syncHarnessConfigFile(canonicalId, engine, activeRoute, getHomeDir())
+        const { metadata } = await syncHarnessConfigFile(canonicalId, engine, activeRoute, getHomeDir())
+        const syncMeta = await loadSyncMeta(orca)
+        syncMeta[canonicalId] = {
+          ...(syncMeta[canonicalId] ?? {}),
+          ...metadata
+        }
+        await saveSyncMeta(orca, syncMeta)
       } catch (err) {
-        orca.log(`Could not ensure ${canonicalId} models.json: ${String(err)}`)
+        orca.log(`Could not auto-sync ${canonicalId} models.json: ${String(err)}`)
       }
     }
 
@@ -881,10 +1116,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const timeoutMs = await getProbeTimeout(orca)
-    const freshStatus = await probeEngine(target, timeoutMs, {
+    const targetWithAuth = await withSecretOnlyAuth(orca, target)
+    const freshRaw = await probeEngine(targetWithAuth, timeoutMs, {
       fetchImpl: testDeps?.fetchImpl,
       homeDir: getHomeDir()
     })
+    const secretIds = new Set(engines.filter((e) => e.hasSecretKey).map((e) => e.id))
+    const freshStatus = sanitizeStatusesForPublic([freshRaw], secretIds)[0]
 
     const cached = await loadCachedStatuses(orca, engines)
     const nextStatuses = cached.statuses.map((s) =>
@@ -917,16 +1155,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existingIdx = engines.findIndex((e) => e.id === id)
     const builtIn = DEFAULT_ENGINES.some((d) => d.id === id)
 
-    const updated: EngineConfig = {
-      id,
-      name: input.name.trim() || id,
-      kind: input.kind,
-      baseUrl: cleanUrl,
-      apiSupport: input.apiSupport,
-      apiKey: input.apiKey?.trim() || undefined,
-      enabled: input.enabled ?? true,
-      builtIn
+    // Store any supplied API key strictly in encrypted orca.secrets (never in plain storage).
+    if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+      await saveEngineSecret(orca, id, input.apiKey.trim())
     }
+    const hasSecret = Boolean(await loadEngineSecret(orca, id))
+
+    const updated: EngineConfig = sanitizeEngineForPublic(
+      {
+        id,
+        name: input.name.trim() || id,
+        kind: input.kind,
+        baseUrl: cleanUrl,
+        apiSupport: input.apiSupport,
+        enabled: input.enabled ?? true,
+        ...(builtIn ? { builtIn: true } : {})
+      },
+      hasSecret
+    )
 
     if (existingIdx >= 0) {
       engines[existingIdx] = updated
@@ -935,6 +1181,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     await saveEngines(orca, engines)
+    await syncActiveBridgeTargets(orca)
     const snapshot = await buildSnapshot(orca, { probe: true })
     broadcast(orca, snapshot)
     return snapshot
@@ -943,14 +1190,222 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('engines.remove', async ({ id }) => {
     const engines = await loadEngines(orca)
     const preset = DEFAULT_ENGINES.find((d) => d.id === id)
+    await saveEngineSecret(orca, id, null)
     const nextEngines = preset
-      ? engines.map((e) => (e.id === id ? { ...preset } : e))
+      ? engines.map((e) => (e.id === id ? sanitizeEngineForPublic(preset, false) : e))
       : engines.filter((e) => e.id !== id)
 
     await saveEngines(orca, nextEngines)
+    await syncActiveBridgeTargets(orca)
     const snapshot = await buildSnapshot(orca, { probe: false })
     broadcast(orca, snapshot)
     return snapshot
+  })
+
+  orca.panels.handle('engines.setSecret', async ({ engineId, apiKey }) => {
+    const engines = await loadEngines(orca)
+    const target = engines.find((e) => e.id === engineId)
+    if (!target) {
+      const err = new Error(`Engine '${engineId}' not found`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    await saveEngineSecret(orca, engineId, apiKey)
+    await syncActiveBridgeTargets(orca)
+    const snapshot = await buildSnapshot(orca, { probe: true })
+    broadcast(orca, snapshot)
+    return snapshot
+  })
+
+  orca.panels.handle('engines.loadModel', async ({ engineId, modelId }) => {
+    const engines = await loadEngines(orca)
+    const target = engines.find((e) => e.id === engineId)
+    if (!target || !modelId.trim()) {
+      const err = new Error(`Engine '${engineId}' or model '${modelId}' invalid`) as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const resolved = await withResolvedEngineAuth(orca, target)
+    const res = await loadEngineModel(resolved, modelId.trim(), 15000, {
+      fetchImpl: testDeps?.fetchImpl,
+      homeDir: getHomeDir()
+    })
+    const snapshot = await buildSnapshot(orca, { probe: true })
+    broadcast(orca, snapshot)
+    return { ...res, snapshot }
+  })
+
+  orca.panels.handle('engines.unloadModel', async ({ engineId, modelId }) => {
+    const engines = await loadEngines(orca)
+    const target = engines.find((e) => e.id === engineId)
+    if (!target || !modelId.trim()) {
+      const err = new Error(`Engine '${engineId}' or model '${modelId}' invalid`) as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const resolved = await withResolvedEngineAuth(orca, target)
+    const res = await unloadEngineModel(resolved, modelId.trim(), 10000, {
+      fetchImpl: testDeps?.fetchImpl,
+      homeDir: getHomeDir()
+    })
+    const snapshot = await buildSnapshot(orca, { probe: true })
+    broadcast(orca, snapshot)
+    return { ...res, snapshot }
+  })
+
+  orca.panels.handle('engines.smokeTest', async ({ engineId, modelId }) => {
+    const engines = await loadEngines(orca)
+    const target = engines.find((e) => e.id === engineId)
+    if (!target) {
+      const err = new Error(`Engine '${engineId}' not found`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const cached = await loadCachedStatuses(orca, engines)
+    const models = cached.statuses.find((s) => s.engine.id === engineId)?.models ?? []
+    const chosenModel =
+      modelId?.trim() ||
+      models.find((m) => m.loaded)?.id ||
+      models.find((m) => m.source !== 'disk')?.id ||
+      models[0]?.id ||
+      'default'
+    const resolved = await withResolvedEngineAuth(orca, target)
+    return smokeTestEngine(resolved, chosenModel, 10000, {
+      fetchImpl: testDeps?.fetchImpl,
+      homeDir: getHomeDir()
+    })
+  })
+
+  orca.panels.handle('presets.save', async ({ id, name, includeFallback }) => {
+    const cleanName = name.trim()
+    if (!cleanName) {
+      const err = new Error('Preset name cannot be empty') as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const [presets, globalRoutes, fallbackPolicy] = await Promise.all([
+      loadPresets(orca),
+      loadGlobalRoutes(orca),
+      loadFallbackPolicy(orca)
+    ])
+    const now = Date.now()
+    const presetId =
+      id?.trim() ||
+      `${cleanName.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'preset'}-${now.toString(36)}`
+    const idx = presets.findIndex((p) => p.id === presetId)
+    const entry: SwitchboardPreset = {
+      id: presetId,
+      name: cleanName,
+      routes: toJsonValue(globalRoutes) as unknown as Record<string, HarnessRoute>,
+      ...(includeFallback ? { fallbackPolicy } : {}),
+      createdAt: idx >= 0 ? presets[idx].createdAt : now,
+      updatedAt: now
+    }
+    if (idx >= 0) presets[idx] = entry
+    else presets.push(entry)
+    await savePresets(orca, presets)
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    return snapshot
+  })
+
+  async function applyPresetById(
+    presetId: string
+  ): Promise<{ presetName: string; routeCount: number; snapshot: PluginSnapshot }> {
+    const presets = await loadPresets(orca)
+    const preset = presets.find((p) => p.id === presetId)
+    if (!preset) {
+      const err = new Error(`Preset '${presetId}' not found`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    await saveGlobalRoutes(orca, preset.routes)
+    if (preset.fallbackPolicy) {
+      await saveFallbackPolicy(orca, preset.fallbackPolicy)
+    }
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    const routeCount = Object.values(preset.routes).filter((r) => r.mode === 'local').length
+    return { presetName: preset.name, routeCount, snapshot }
+  }
+
+  orca.panels.handle('presets.apply', async ({ id }) => {
+    return applyPresetById(id)
+  })
+
+  orca.panels.handle('presets.rename', async ({ id, name }) => {
+    const cleanName = name.trim()
+    if (!cleanName) {
+      const err = new Error('Preset name cannot be empty') as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const presets = await loadPresets(orca)
+    const idx = presets.findIndex((p) => p.id === id)
+    if (idx < 0) {
+      const err = new Error(`Preset '${id}' not found`) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    presets[idx] = { ...presets[idx], name: cleanName, updatedAt: Date.now() }
+    await savePresets(orca, presets)
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    return snapshot
+  })
+
+  orca.panels.handle('presets.delete', async ({ id }) => {
+    const presets = await loadPresets(orca)
+    const next = presets.filter((p) => p.id !== id)
+    await savePresets(orca, next)
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    return snapshot
+  })
+
+  orca.panels.handle('bridge.configure', async ({ enabled, engineId }) => {
+    if (!enabled) {
+      const status = await bridge.stop()
+      const snapshot = await buildSnapshot(orca, { probe: false })
+      broadcast(orca, snapshot)
+      return { bridge: status, snapshot }
+    }
+    const [engines, fallbackPolicy] = await Promise.all([
+      loadEngines(orca),
+      loadFallbackPolicy(orca)
+    ])
+    let primaryBase: EngineConfig | undefined
+    if (engineId) {
+      const explicit = engines.find((e) => e.id === engineId)
+      if (explicit && explicit.apiSupport === 'anthropic') {
+        const err = new Error('Target engine must support OpenAI /v1/chat/completions.') as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
+      }
+      primaryBase = explicit
+    } else {
+      primaryBase = engines.find(
+        (e) => e.enabled && (e.apiSupport === 'openai' || e.apiSupport === 'both')
+      )
+    }
+    if (!primaryBase) {
+      const err = new Error('No OpenAI-compatible engine found for the compatibility bridge.') as Error & {
+        code?: string
+      }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const targets = await buildBridgeTargets(orca, primaryBase, engines, fallbackPolicy)
+    const status = await bridge.start(targets)
+    const snapshot = await buildSnapshot(orca, { probe: false })
+    broadcast(orca, snapshot)
+    return { bridge: status, snapshot }
   })
 
   orca.panels.handle('routes.set', async ({ harnessId, scope, repoId, workspaceId, route }) => {
@@ -1016,7 +1471,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           const engines = await loadEngines(orca)
           const baseEngine = engines.find((e) => e.id === route.engineId)
           if (baseEngine) {
-            const engine = await withResolvedEngineAuth(baseEngine)
+            const engine = await withResolvedEngineAuth(orca, baseEngine)
             const { metadata } = await syncHarnessConfigFile(
               canonicalId,
               engine,
@@ -1078,6 +1533,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           : current.backupModelId
     }
     await saveFallbackPolicy(orca, nextPolicy)
+    await syncActiveBridgeTargets(orca)
     const snapshot = await buildSnapshot(orca, { probe: false })
     broadcast(orca, snapshot)
     return snapshot
@@ -1167,7 +1623,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
-    const engine = await withResolvedEngineAuth(baseEngine)
+    const engine = await withResolvedEngineAuth(orca, baseEngine)
 
     const { path: filePath, metadata } = await syncHarnessConfigFile(
       canonicalId,
@@ -1263,7 +1719,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         continue
       }
       try {
-        const engine = await withResolvedEngineAuth(baseEngine)
+        const engine = await withResolvedEngineAuth(orca, baseEngine)
         const { metadata } = await syncHarnessConfigFile(harnessId, engine, route, getHomeDir())
         syncMeta[harnessId] = {
           ...(syncMeta[harnessId] ?? {}),
@@ -1286,15 +1742,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     const files = await inspectConfigFiles(syncMeta, getHomeDir(), BUILT_IN_HARNESSES)
     let count = 0
     const errors: string[] = []
+    const restoredPaths = new Set<string>()
 
     for (const file of files) {
       if (!file.hasBackup && !syncMeta[file.harnessId]) continue
+      if (restoredPaths.has(file.path)) {
+        delete syncMeta[file.harnessId]
+        continue
+      }
       try {
         await restoreHarnessConfigFile(file.harnessId, getHomeDir())
+        restoredPaths.add(file.path)
         delete syncMeta[file.harnessId]
         count += 1
       } catch (err) {
         errors.push(`${file.harnessId}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    for (const file of files) {
+      if (restoredPaths.has(file.path)) {
+        delete syncMeta[file.harnessId]
       }
     }
 
@@ -1308,64 +1775,67 @@ export default function activate(orca: OrcaWorkerApi): void {
     return publishLocalCatalogToBots(orca, input?.harnessIds)
   })
 
-  orca.panels.handle('harnesses.install', async ({ harnessId, scope, repoId, workspaceId }) => {
-    const def = findHarnessDefinition(harnessId)
-    if (!def) {
-      const err = new Error(`Unknown harness '${harnessId}'`) as Error & { code?: string }
-      err.code = 'invalid_params'
-      throw err
-    }
-
-    const focused = await readFocusedWorkspace(orca)
-    const targetRepoId = repoId ?? focused?.repoId
-    const targetWsId = workspaceId ?? focused?.workspaceId
-
-    if (scope === 'repo' && def.install.supportsScopedInstall && !targetRepoId) {
-      const err = new Error('repoId is required for repository-scoped harness installation') as Error & {
-        code?: string
+  orca.panels.handle(
+    'harnesses.install',
+    async ({ harnessId, scope, repoId, workspaceId, version, confirmed }) => {
+      const def = findHarnessDefinition(harnessId)
+      if (!def) {
+        const err = new Error(`Unknown harness '${harnessId}'`) as Error & { code?: string }
+        err.code = 'invalid_params'
+        throw err
       }
-      err.code = 'invalid_params'
-      throw err
-    }
-    if (scope === 'workspace' && def.install.supportsScopedInstall && !targetWsId) {
-      const err = new Error('workspaceId is required for worktree-scoped harness installation') as Error & {
-        code?: string
+      if (scope !== 'repo' && scope !== 'workspace') {
+        const err = new Error(
+          'In-plugin installation is restricted to Repo or Worktree scopes. For global installs, copy and run the official command in your terminal.'
+        ) as Error & { code?: string }
+        err.code = 'invalid_params'
+        throw err
       }
-      err.code = 'invalid_params'
-      throw err
-    }
+      if (confirmed !== true) {
+        const err = new Error(
+          'Explicit user confirmation is required before installing a scoped harness package.'
+        ) as Error & { code?: string }
+        err.code = 'invalid_params'
+        throw err
+      }
 
-    const res = await installHarnessCli(
-      def.id,
-      scope,
-      {
-        ...(targetRepoId ? { repoId: targetRepoId } : {}),
-        ...(targetWsId ? { workspaceId: targetWsId } : {})
-      },
-      {
+      const focused = await readFocusedWorkspace(orca)
+      const scopeId =
+        scope === 'repo' ? (repoId ?? focused?.repoId) : (workspaceId ?? focused?.workspaceId)
+      if (!scopeId) {
+        const err = new Error(`No active ${scope} selected for scoped harness installation.`) as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
+      }
+
+      const res = await installScopedHarnessCli(def.id, scope, scopeId, {
         homeDir: getHomeDir(),
         pathEnv: testDeps?.pathEnv,
-        runCommandImpl: testDeps?.runCommandImpl
+        runCommandImpl: testDeps?.runCommandImpl,
+        version,
+        confirmed: true
+      })
+
+      const snapshot = await buildSnapshot(orca, { probe: false })
+      broadcast(orca, snapshot)
+      const status = snapshot.harnessInstalls[def.id]
+      void orca.host
+        .call('notifications.show', { title: 'Harness Switchboard', body: res.message })
+        .catch(() => {})
+
+      return {
+        ok: true,
+        harnessId: def.id,
+        scope: res.effectiveScope,
+        command: res.command,
+        message: res.message,
+        status,
+        snapshot
       }
-    )
-
-    const snapshot = await buildSnapshot(orca, { probe: false })
-    broadcast(orca, snapshot)
-    const status = snapshot.harnessInstalls[def.id]
-    void orca.host
-      .call('notifications.show', { title: 'Harness Switchboard', body: res.message })
-      .catch(() => {})
-
-    return {
-      ok: true,
-      harnessId: def.id,
-      scope: res.effectiveScope,
-      command: res.command,
-      message: res.message,
-      status,
-      snapshot
     }
-  })
+  )
 
   orca.panels.handle('harnesses.uninstall', async ({ harnessId, scope, repoId, workspaceId }) => {
     const def = findHarnessDefinition(harnessId)
@@ -1374,39 +1844,26 @@ export default function activate(orca: OrcaWorkerApi): void {
       err.code = 'invalid_params'
       throw err
     }
+    if (scope !== 'repo' && scope !== 'workspace') {
+      const err = new Error(
+        'Only Repo- or Worktree-scoped harness installs can be removed by the plugin.'
+      ) as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
 
     const focused = await readFocusedWorkspace(orca)
-    const targetRepoId = repoId ?? focused?.repoId
-    const targetWsId = workspaceId ?? focused?.workspaceId
-
-    if (scope === 'repo' && !targetRepoId) {
-      const err = new Error('No active repository selected to uninstall from.') as Error & {
-        code?: string
-      }
-      err.code = 'invalid_params'
-      throw err
-    }
-    if (scope === 'workspace' && !targetWsId) {
-      const err = new Error('No active worktree selected to uninstall from.') as Error & {
+    const scopeId =
+      scope === 'repo' ? (repoId ?? focused?.repoId) : (workspaceId ?? focused?.workspaceId)
+    if (!scopeId) {
+      const err = new Error(`No active ${scope} selected to uninstall from.`) as Error & {
         code?: string
       }
       err.code = 'invalid_params'
       throw err
     }
 
-    const res = await uninstallHarnessCli(
-      def.id,
-      scope,
-      {
-        ...(targetRepoId ? { repoId: targetRepoId } : {}),
-        ...(targetWsId ? { workspaceId: targetWsId } : {})
-      },
-      {
-        homeDir: getHomeDir(),
-        pathEnv: testDeps?.pathEnv,
-        runCommandImpl: testDeps?.runCommandImpl
-      }
-    )
+    const res = await uninstallScopedHarnessCli(def.id, scope, scopeId, getHomeDir())
 
     const snapshot = await buildSnapshot(orca, { probe: false })
     broadcast(orca, snapshot)
@@ -1448,7 +1905,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (route.mode !== 'local' || !route.modelId) continue
       const baseEngine = engines.find((e) => e.id === route.engineId)
       if (!baseEngine) continue
-      const engine = await withResolvedEngineAuth(baseEngine)
+      const engine = await withResolvedEngineAuth(orca, baseEngine)
       const { metadata } = await syncHarnessConfigFile(harnessId, engine, route, getHomeDir())
       syncMeta[harnessId] = {
         ...(syncMeta[harnessId] ?? {}),
@@ -1487,4 +1944,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     void orca.host.call('notifications.show', { title: 'Harness Switchboard', body: msg }).catch(() => {})
     return msg
   })
+
+  for (const slot of [1, 2, 3] as const) {
+    orca.commands.register(`harness-switchboard.applyPreset${slot}`, async () => {
+      const presets = await loadPresets(orca)
+      const target = presets[slot - 1]
+      if (!target) {
+        const msg = `No saved preset in slot ${slot}. Save one in the Harness Switchboard sidebar first.`
+        void orca.host.call('notifications.show', { title: 'Harness Switchboard', body: msg }).catch(() => {})
+        return msg
+      }
+      const res = await applyPresetById(target.id)
+      const msg = `Applied preset "${res.presetName}" (${res.routeCount} local route(s)).`
+      void orca.host.call('notifications.show', { title: 'Harness Switchboard', body: msg }).catch(() => {})
+      return msg
+    })
+  }
+
+  return {
+    dispose() {
+      if (activeBridge === bridge) activeBridge = null
+      void bridge.stop()
+    }
+  }
+}
+
+export async function deactivate(): Promise<void> {
+  const bridge = activeBridge
+  activeBridge = null
+  if (bridge) {
+    await bridge.stop()
+  }
 }

@@ -1,5 +1,6 @@
 // Typed panel <-> worker RPC protocol. Shared by src/panel.tsx and src/worker.ts.
 import type {
+  BridgeStatus,
   ConfigFileStatus,
   EngineApiSupport,
   EngineKind,
@@ -8,7 +9,8 @@ import type {
   HarnessInstallStatus,
   HarnessRoute,
   PluginSnapshot,
-  RouteScope
+  RouteScope,
+  SmokeTestResult
 } from './types'
 
 export interface SetRouteInput {
@@ -21,7 +23,18 @@ export interface SetRouteInput {
 
 export interface InstallHarnessInput {
   harnessId: string
-  scope: RouteScope
+  scope: 'repo' | 'workspace'
+  repoId?: string
+  workspaceId?: string
+  /** Explicit version pin (e.g. "0.73.1"); defaults to the harness's built-in pinnedVersion. */
+  version?: string
+  /** Must be true — enforces explicit user confirmation before scoped package installation. */
+  confirmed?: boolean
+}
+
+export interface UninstallHarnessInput {
+  harnessId: string
+  scope: 'repo' | 'workspace'
   repoId?: string
   workspaceId?: string
 }
@@ -67,6 +80,42 @@ declare module 'orca' {
     'engines.upsert': { input: UpsertEngineInput; output: PluginSnapshot }
     /** Delete a custom inference engine or reset a built-in engine to defaults. */
     'engines.remove': { input: { id: string }; output: PluginSnapshot }
+    /** Store or clear an encrypted API key for an engine in Orca's OS keyring (`secrets:own`). */
+    'engines.setSecret': { input: { engineId: string; apiKey: string | null }; output: PluginSnapshot }
+    /** Load / preload a model into memory on a supported local engine (Ollama, LM Studio, oMLX). */
+    'engines.loadModel': {
+      input: { engineId: string; modelId: string }
+      output: { ok: boolean; message: string; snapshot: PluginSnapshot }
+    }
+    /** Unload a model from memory on a supported local engine (Ollama, LM Studio, oMLX). */
+    'engines.unloadModel': {
+      input: { engineId: string; modelId: string }
+      output: { ok: boolean; message: string; snapshot: PluginSnapshot }
+    }
+    /** Run a fast non-streaming completion smoke-test checking auth, latency, and OpenAI/Anthropic compatibility. */
+    'engines.smokeTest': {
+      input: { engineId: string; modelId?: string }
+      output: SmokeTestResult
+    }
+    /** Save current global routes (and optional fallback policy) as a named preset. */
+    'presets.save': {
+      input: { id?: string; name: string; includeFallback?: boolean }
+      output: PluginSnapshot
+    }
+    /** Apply a saved preset to global routes. */
+    'presets.apply': {
+      input: { id: string }
+      output: { presetName: string; routeCount: number; snapshot: PluginSnapshot }
+    }
+    /** Rename a saved preset. */
+    'presets.rename': { input: { id: string; name: string }; output: PluginSnapshot }
+    /** Delete a saved preset. */
+    'presets.delete': { input: { id: string }; output: PluginSnapshot }
+    /** Enable or disable the optional localhost-only Anthropic <-> OpenAI compatibility bridge. */
+    'bridge.configure': {
+      input: { enabled: boolean; engineId?: string }
+      output: { bridge: BridgeStatus; snapshot: PluginSnapshot }
+    }
     /** Save or clear a harness route globally, for a repository, or for the focused workspace. */
     'routes.set': { input: SetRouteInput; output: PluginSnapshot }
     /** Clear all local routes back to Cloud / Default for the chosen scope. */
@@ -96,10 +145,10 @@ declare module 'orca' {
       input?: { harnessIds?: string[] }
       output: { harnesses: string[]; modelCount: number; errors: string[]; snapshot: PluginSnapshot }
     }
-    /** Install a missing coding agent harness globally, for a repository, or for a worktree. */
+    /** Install a version-pinned harness into an isolated Repo or Worktree tool directory (explicitly confirmed). */
     'harnesses.install': { input: InstallHarnessInput; output: InstallHarnessResult }
-    /** Uninstall a coding agent harness globally, from a repository, or from a worktree. */
-    'harnesses.uninstall': { input: InstallHarnessInput; output: InstallHarnessResult }
+    /** Remove a repo- or worktree-scoped harness install from ~/.orca-switchboard/tools/. */
+    'harnesses.uninstall': { input: UninstallHarnessInput; output: InstallHarnessResult }
   }
 
   interface PluginPanelEvents {

@@ -31,6 +31,7 @@ import {
   Tab,
   Tabs,
   Text,
+  Textarea,
   update,
   type IconName,
   type OrcaNode,
@@ -41,9 +42,11 @@ import './protocol'
 import {
   CONTEXT_PRESETS,
   DEFAULT_FALLBACK_POLICY,
+  EMPTY_BRIDGE_STATUS,
   EMPTY_FAVORITES,
   EMPTY_HIDDEN,
   modelFavoriteKey,
+  type BridgeStatus,
   type ConfigFileStatus,
   type DiscoveredModel,
   type EngineApiSupport,
@@ -58,7 +61,10 @@ import {
   type HiddenState,
   type OfflineFallbackMode,
   type PluginSnapshot,
-  type RouteScope
+  type ReasoningEffort,
+  type RouteScope,
+  type SmokeTestResult,
+  type SwitchboardPreset
 } from './types'
 
 const FALLBACK_STARTER_HARNESSES = new Set(['claude', 'codex', 'opencode'])
@@ -70,6 +76,9 @@ interface HarnessDraft {
   modelId: string
   customModelId: string
   contextLength: number
+  reasoningEffort: '' | ReasoningEffort
+  extraArgs: string
+  extraEnvText: string
 }
 
 interface EngineDraft {
@@ -77,8 +86,11 @@ interface EngineDraft {
   kind: EngineKind
   baseUrl: string
   apiSupport: EngineApiSupport
-  apiKey: string
   enabled: boolean
+}
+
+interface NewEngineDraft extends EngineDraft {
+  apiKey: string
 }
 
 interface BannerMessage {
@@ -96,7 +108,16 @@ const activeTabAtom = atom('activeTab', 'harnesses', { persist: 'plugin' })
 const showOverviewAtom = atom<boolean>(false)
 const scopeAtom = atom<RouteScope>('scope', 'global', { persist: 'plugin' })
 const backupModelInputAtom = atom<string | null>(null)
+const confirmInstallAtom = atom<string | null>(null)
 const confirmUninstallAtom = atom<string | null>(null)
+const installVersionDraftsAtom = atom<Record<string, string>>({})
+const smokeTestsAtom = atom<Record<string, SmokeTestResult>>({})
+const engineSecretInputsAtom = atom<Record<string, string>>({})
+const presetNameDraftAtom = atom<string>('')
+const presetIncludeFallbackAtom = atom<boolean>(false)
+const renamingPresetIdAtom = atom<string | null>(null)
+const renamePresetValueAtom = atom<string>('')
+const bridgeTargetDraftAtom = atom<string | null>(null)
 const harnessFilterAtom = atom<string>('')
 const expandedHarnessAtom = atom<string | null>('claude')
 const expandedEnginesAtom = atom<Record<string, boolean>>({})
@@ -104,7 +125,7 @@ const expandedModelsByEngineAtom = atom<Record<string, boolean>>({})
 const expandedEngineSettingsAtom = atom<Record<string, boolean>>({})
 const harnessDraftsAtom = atom<Record<string, HarnessDraft>>({})
 const engineDraftsAtom = atom<Record<string, EngineDraft>>({})
-const newEngineDraftAtom = atom<EngineDraft>({
+const newEngineDraftAtom = atom<NewEngineDraft>({
   name: '',
   kind: 'custom',
   baseUrl: 'http://127.0.0.1:10100',
@@ -435,6 +456,37 @@ function formatContextLabel(tokens: number): string {
   return `${Math.round(tokens / 1024)}K tokens`
 }
 
+function formatVramBytes(bytes?: number): string | null {
+  if (!bytes || bytes <= 0) return null
+  const gb = bytes / (1024 * 1024 * 1024)
+  if (gb >= 1) return `${gb.toFixed(gb >= 10 ? 1 : 2)} GB VRAM`
+  const mb = Math.round(bytes / (1024 * 1024))
+  return mb > 0 ? `${mb} MB VRAM` : null
+}
+
+function formatExtraEnv(extraEnv?: Record<string, string>): string {
+  if (!extraEnv) return ''
+  return Object.entries(extraEnv)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n')
+}
+
+function parseExtraEnv(raw: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    const val = trimmed.slice(eq + 1).trim()
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      out[key] = val
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function closestContextPreset(tokens?: number): number {
   if (!tokens || tokens <= 0) return 65536
   const target = Math.min(tokens, 1048576)
@@ -505,12 +557,25 @@ function defaultEngineForHarness(snap: PluginSnapshot, harness: HarnessDefinitio
   return ordered[0]?.engine.id ?? 'omlx'
 }
 
+function draftScopeKey(snap: PluginSnapshot, harnessId: string, scope: RouteScope): string {
+  const effectiveScope = resolveScope(scope, snap)
+  const scopeId =
+    effectiveScope === 'workspace'
+      ? snap.focusedWorkspace?.workspaceId ?? ''
+      : effectiveScope === 'repo'
+        ? snap.focusedWorkspace?.repoId ?? ''
+        : 'global'
+  return `${effectiveScope}:${scopeId}:${harnessId}`
+}
+
 function getOrCreateDraft(
   snap: PluginSnapshot,
   harness: HarnessDefinition,
-  route: HarnessRoute | null
+  route: HarnessRoute | null,
+  scope: RouteScope
 ): HarnessDraft {
-  const existing = read(harnessDraftsAtom)[harness.id]
+  const key = draftScopeKey(snap, harness.id, scope)
+  const existing = read(harnessDraftsAtom)[key]
   if (existing) return existing
 
   const engineId = route?.engineId ?? defaultEngineForHarness(snap, harness)
@@ -524,19 +589,31 @@ function getOrCreateDraft(
     engineId,
     modelId: isDiscovered ? savedModel : discoveredIds[0] ?? '',
     customModelId: savedModel && !isDiscovered ? savedModel : '',
-    contextLength: route?.contextLength ?? 65536
+    contextLength: route?.contextLength ?? 65536,
+    reasoningEffort: route?.reasoningEffort ?? '',
+    extraArgs: route?.extraArgs ?? '',
+    extraEnvText: formatExtraEnv(route?.extraEnv)
   }
 }
 
 function patchHarnessDraft(
-  harnessId: string,
+  draftKey: string,
   base: HarnessDraft,
   patch: Partial<HarnessDraft>
 ): void {
   update(harnessDraftsAtom, (prev) => ({
     ...prev,
-    [harnessId]: { ...base, ...patch }
+    [draftKey]: { ...base, ...patch }
   }))
+}
+
+function clearHarnessDraftKey(draftKey: string): void {
+  update(harnessDraftsAtom, (prev) => {
+    if (!(draftKey in prev)) return prev
+    const next = { ...prev }
+    delete next[draftKey]
+    return next
+  })
 }
 
 function getEngineDraft(engine: EngineConfig): { draft: EngineDraft; isDirty: boolean } {
@@ -545,7 +622,6 @@ function getEngineDraft(engine: EngineConfig): { draft: EngineDraft; isDirty: bo
     const isDirty =
       existing.baseUrl !== engine.baseUrl ||
       existing.apiSupport !== engine.apiSupport ||
-      existing.apiKey !== (engine.apiKey ?? '') ||
       existing.enabled !== engine.enabled ||
       existing.name !== engine.name
     return { draft: existing, isDirty }
@@ -556,7 +632,6 @@ function getEngineDraft(engine: EngineConfig): { draft: EngineDraft; isDirty: bo
       kind: engine.kind,
       baseUrl: engine.baseUrl,
       apiSupport: engine.apiSupport,
-      apiKey: engine.apiKey ?? '',
       enabled: engine.enabled
     },
     isDirty: false
@@ -619,16 +694,16 @@ async function refreshEngines(): Promise<void> {
   }
 }
 
-async function discoverEngineModels(engineId: string, harnessIdToSync?: string): Promise<void> {
+async function discoverEngineModels(engineId: string, draftKeyToSync?: string): Promise<void> {
   set(busyKeyAtom, `discover:${engineId}`)
   try {
     const { status, snapshot } = await plugin.request('engines.discover', { engineId })
     set(snapshotAtom, snapshot)
-    if (harnessIdToSync && status.models.length > 0) {
-      const current = read(harnessDraftsAtom)[harnessIdToSync]
+    if (draftKeyToSync && status.models.length > 0) {
+      const current = read(harnessDraftsAtom)[draftKeyToSync]
       if (current && current.engineId === engineId && !current.modelId && !current.customModelId) {
         const sorted = sortModels(snapshot, engineId, status.models)
-        patchHarnessDraft(harnessIdToSync, current, { modelId: sorted[0].id })
+        patchHarnessDraft(draftKeyToSync, current, { modelId: sorted[0].id })
       }
     }
     const name = status.engine.name
@@ -675,6 +750,8 @@ async function applyHarnessRoute(
   const effectiveScope = resolveScope(scope, snap)
 
   set(busyKeyAtom, `route:${harness.id}`)
+  const parsedExtraEnv = parseExtraEnv(draft.extraEnvText)
+  const trimmedExtraArgs = draft.extraArgs.trim()
   try {
     const nextSnap = await plugin.request('routes.set', {
       harnessId: harness.id,
@@ -685,10 +762,14 @@ async function applyHarnessRoute(
         mode: 'local' as const,
         engineId: draft.engineId,
         modelId: chosenModel,
-        contextLength: draft.contextLength
+        contextLength: draft.contextLength,
+        ...(draft.reasoningEffort ? { reasoningEffort: draft.reasoningEffort } : {}),
+        ...(trimmedExtraArgs ? { extraArgs: trimmedExtraArgs } : {}),
+        ...(parsedExtraEnv ? { extraEnv: parsedExtraEnv } : {})
       }
     })
     set(snapshotAtom, nextSnap)
+    clearHarnessDraftKey(draftScopeKey(snap, harness.id, effectiveScope))
     const engineName =
       nextSnap.engines.find((e) => e.engine.id === draft.engineId)?.engine.name ?? draft.engineId
     const scopeLabel =
@@ -726,6 +807,7 @@ async function clearHarnessRoute(
       route: null
     })
     set(snapshotAtom, nextSnap)
+    clearHarnessDraftKey(draftScopeKey(snap, harness.id, effectiveScope))
     set(bannerAtom, {
       tone: 'neutral',
       text:
@@ -807,25 +889,27 @@ async function publishBotCatalog(harnessIds?: string[]): Promise<void> {
 async function installMissingHarness(
   snap: PluginSnapshot,
   harness: HarnessDefinition,
-  scope: RouteScope
+  scope: 'repo' | 'workspace',
+  version?: string
 ): Promise<void> {
   const wsId = snap.focusedWorkspace?.workspaceId
   const repoId = snap.focusedWorkspace?.repoId
-  const effectiveScope: RouteScope = harness.install.supportsScopedInstall
-    ? resolveScope(scope, snap)
-    : 'global'
+  const trimmedVersion = version?.trim() || undefined
 
+  set(confirmInstallAtom, null)
   set(busyKeyAtom, `install:${harness.id}`)
   set(bannerAtom, {
     tone: 'neutral',
-    text: `Installing ${harness.name} (${effectiveScope === 'workspace' ? 'worktree' : effectiveScope})…`
+    text: `Installing pinned ${harness.name}${trimmedVersion ? `@${trimmedVersion}` : ''} (${scope === 'workspace' ? 'worktree' : 'repo'})…`
   })
   try {
     const res = await plugin.request('harnesses.install', {
       harnessId: harness.id,
-      scope: effectiveScope,
-      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
-      ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
+      scope,
+      ...(scope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(scope === 'repo' && repoId ? { repoId } : {}),
+      ...(trimmedVersion ? { version: trimmedVersion } : {}),
+      confirmed: true
     })
     set(snapshotAtom, res.snapshot)
     set(bannerAtom, { tone: 'success', text: res.message })
@@ -839,27 +923,185 @@ async function installMissingHarness(
 async function uninstallHarness(
   snap: PluginSnapshot,
   harness: HarnessDefinition,
-  scope: RouteScope
+  scope: 'repo' | 'workspace'
 ): Promise<void> {
   const wsId = snap.focusedWorkspace?.workspaceId
   const repoId = snap.focusedWorkspace?.repoId
-  const effectiveScope = resolveScope(scope, snap)
 
   set(confirmUninstallAtom, null)
   set(busyKeyAtom, `uninstall:${harness.id}`)
   set(bannerAtom, {
     tone: 'neutral',
-    text: `Uninstalling ${harness.name} (${effectiveScope === 'workspace' ? 'worktree' : effectiveScope})…`
+    text: `Uninstalling ${harness.name} (${scope === 'workspace' ? 'worktree' : 'repo'})…`
   })
   try {
     const res = await plugin.request('harnesses.uninstall', {
       harnessId: harness.id,
-      scope: effectiveScope,
-      ...(effectiveScope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
-      ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
+      scope,
+      ...(scope === 'workspace' && wsId ? { workspaceId: wsId } : {}),
+      ...(scope === 'repo' && repoId ? { repoId } : {})
     })
     set(snapshotAtom, res.snapshot)
     set(bannerAtom, { tone: 'neutral', text: res.message })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function saveEngineSecretKey(engine: EngineConfig, apiKey: string | null): Promise<void> {
+  set(busyKeyAtom, `secret:${engine.id}`)
+  try {
+    const nextSnap = await plugin.request('engines.setSecret', {
+      engineId: engine.id,
+      apiKey: apiKey && apiKey.trim() ? apiKey.trim() : null
+    })
+    set(snapshotAtom, nextSnap)
+    update(engineSecretInputsAtom, (prev) => {
+      const next = { ...prev }
+      delete next[engine.id]
+      return next
+    })
+    set(bannerAtom, {
+      tone: apiKey ? 'success' : 'neutral',
+      text: apiKey
+        ? `Stored encrypted API key for ${engine.name} in OS keyring and re-probed.`
+        : `Cleared stored API key for ${engine.name}.`
+    })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function loadOrUnloadModel(
+  engineId: string,
+  modelId: string,
+  action: 'load' | 'unload'
+): Promise<void> {
+  set(busyKeyAtom, `model-${action}:${engineId}:${modelId}`)
+  try {
+    const res =
+      action === 'load'
+        ? await plugin.request('engines.loadModel', { engineId, modelId })
+        : await plugin.request('engines.unloadModel', { engineId, modelId })
+    set(snapshotAtom, res.snapshot)
+    set(bannerAtom, { tone: res.ok ? 'success' : 'warning', text: res.message })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function runEngineSmokeTest(engine: EngineConfig, modelId?: string): Promise<void> {
+  set(busyKeyAtom, `smoke:${engine.id}`)
+  try {
+    const result = await plugin.request('engines.smokeTest', {
+      engineId: engine.id,
+      ...(modelId ? { modelId } : {})
+    })
+    update(smokeTestsAtom, (prev) => ({ ...prev, [engine.id]: result }))
+    set(bannerAtom, {
+      tone: result.ok ? 'success' : 'danger',
+      text: `${engine.name} smoke-test: ${result.message}`
+    })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function saveCurrentAsPreset(): Promise<void> {
+  const name = read(presetNameDraftAtom).trim()
+  if (!name) {
+    set(bannerAtom, { tone: 'warning', text: 'Enter a name for the preset first.' })
+    return
+  }
+  const includeFallback = read(presetIncludeFallbackAtom)
+  set(busyKeyAtom, 'preset:save')
+  try {
+    const nextSnap = await plugin.request('presets.save', { name, includeFallback })
+    set(snapshotAtom, nextSnap)
+    set(presetNameDraftAtom, '')
+    set(bannerAtom, { tone: 'success', text: `Saved preset "${name}".` })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function applySavedPreset(preset: SwitchboardPreset): Promise<void> {
+  set(busyKeyAtom, `preset:apply:${preset.id}`)
+  try {
+    const res = await plugin.request('presets.apply', { id: preset.id })
+    set(snapshotAtom, res.snapshot)
+    set(harnessDraftsAtom, {})
+    set(bannerAtom, {
+      tone: 'success',
+      text: `Applied preset "${res.presetName}" (${res.routeCount} local route(s)).`
+    })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function renameSavedPreset(id: string, name: string): Promise<void> {
+  const trimmed = name.trim()
+  if (!trimmed) {
+    set(bannerAtom, { tone: 'warning', text: 'Preset name cannot be empty.' })
+    return
+  }
+  set(busyKeyAtom, `preset:rename:${id}`)
+  try {
+    const nextSnap = await plugin.request('presets.rename', { id, name: trimmed })
+    set(snapshotAtom, nextSnap)
+    set(renamingPresetIdAtom, null)
+    set(renamePresetValueAtom, '')
+    set(bannerAtom, { tone: 'success', text: `Renamed preset to "${trimmed}".` })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function deleteSavedPreset(preset: SwitchboardPreset): Promise<void> {
+  set(busyKeyAtom, `preset:delete:${preset.id}`)
+  try {
+    const nextSnap = await plugin.request('presets.delete', { id: preset.id })
+    set(snapshotAtom, nextSnap)
+    if (read(renamingPresetIdAtom) === preset.id) {
+      set(renamingPresetIdAtom, null)
+    }
+    set(bannerAtom, { tone: 'neutral', text: `Deleted preset "${preset.name}".` })
+  } catch (err) {
+    showError(err)
+  } finally {
+    set(busyKeyAtom, null)
+  }
+}
+
+async function configureBridge(enabled: boolean, engineId?: string): Promise<void> {
+  set(busyKeyAtom, 'bridge:configure')
+  try {
+    const res = await plugin.request('bridge.configure', {
+      enabled,
+      ...(engineId ? { engineId } : {})
+    })
+    set(snapshotAtom, res.snapshot)
+    set(bannerAtom, {
+      tone: res.bridge.running ? 'success' : 'neutral',
+      text: res.bridge.running
+        ? `Anthropic ↔ OpenAI bridge listening at ${res.bridge.url} -> ${res.bridge.targetEngineName ?? res.bridge.targetEngineId}.`
+        : 'Stopped localhost Anthropic ↔ OpenAI bridge.'
+    })
   } catch (err) {
     showError(err)
   } finally {
@@ -889,7 +1131,6 @@ async function saveEngineConfig(engine: EngineConfig, draft: EngineDraft): Promi
       kind: draft.kind,
       baseUrl: draft.baseUrl,
       apiSupport: draft.apiSupport,
-      ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
       enabled: draft.enabled
     })
     set(snapshotAtom, nextSnap)
@@ -1012,6 +1253,20 @@ async function resetAllRoutes(snap: PluginSnapshot, scope: RouteScope): Promise<
       ...(effectiveScope === 'repo' && repoId ? { repoId } : {})
     })
     set(snapshotAtom, nextSnap)
+    const scopeId =
+      effectiveScope === 'workspace'
+        ? wsId ?? ''
+        : effectiveScope === 'repo'
+          ? repoId ?? ''
+          : 'global'
+    const prefix = `${effectiveScope}:${scopeId}:`
+    update(harnessDraftsAtom, (prev) => {
+      const next: Record<string, HarnessDraft> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v
+      }
+      return next
+    })
     set(bannerAtom, {
       tone: 'neutral',
       text:
@@ -1065,6 +1320,27 @@ export function setup(ctx: PanelContext): void {
     })
 }
 
+function formatScopedCommandPreview(
+  harness: HarnessDefinition,
+  install: HarnessInstallStatus | null,
+  versionPin: string
+): string {
+  const trimmed = versionPin.trim()
+  const spec = harness.install
+  if (spec.strategy === 'npm' && spec.packageName) {
+    const pkgSpec = trimmed ? `${spec.packageName}@${trimmed}` : spec.packageName
+    return `npm install --prefix ~/.orca-switchboard/tools/<scope>/${harness.id} ${pkgSpec}`
+  }
+  if (spec.strategy === 'python' && spec.packageName) {
+    const pkgSpec = trimmed ? `${spec.packageName}==${trimmed}` : spec.packageName
+    const usesPipFallback = install?.scopedCommand?.startsWith('python3 -m venv')
+    return usesPipFallback
+      ? `python3 -m venv && pip install ${pkgSpec}`
+      : `uv venv && uv pip install ${pkgSpec}`
+  }
+  return install?.scopedCommand ?? install?.globalCommand ?? ''
+}
+
 function HarnessItem({
   snap,
   harness,
@@ -1079,7 +1355,8 @@ function HarnessItem({
   const fav = isHarnessFav(snap, harness.id)
   const hidden = isHarnessHidden(snap, harness.id)
   const { route, source: routeSource, inherited } = getEffectiveRoute(snap, harness.id, scope)
-  const draft = getOrCreateDraft(snap, harness, route)
+  const draftKey = draftScopeKey(snap, harness.id, scope)
+  const draft = getOrCreateDraft(snap, harness, route, scope)
   const activeEngine = snap.engines.find((e) => e.engine.id === draft.engineId)
   const configFile = snap.configFiles.find((f) => f.harnessId === harness.id)
   const install = getHarnessInstall(snap, harness.id)
@@ -1150,43 +1427,46 @@ function HarnessItem({
         ? ' (global)'
         : ''
 
-  const effectiveInstallScope: RouteScope = harness.install.supportsScopedInstall
-    ? resolveScope(scope, snap)
-    : 'global'
+  const resolvedScope = resolveScope(scope, snap)
+  const scopedInstallTarget: 'repo' | 'workspace' | null =
+    harness.install.supportsScopedInstall && (resolvedScope === 'repo' || resolvedScope === 'workspace')
+      ? resolvedScope
+      : null
+
+  const versionPinValue =
+    read(installVersionDraftsAtom)[harness.id] ?? install?.pinnedVersion ?? harness.install.pinnedVersion ?? ''
 
   const installButtonLabel =
-    effectiveInstallScope === 'workspace'
-      ? 'Install for Worktree'
-      : effectiveInstallScope === 'repo'
-        ? 'Install for Repo'
-        : 'Install Globally'
+    scopedInstallTarget === 'workspace' ? 'Install for Worktree' : 'Install for Repo'
 
-  const installCommandPreview =
-    effectiveInstallScope === 'global'
-      ? install?.globalCommand ?? ''
-      : install?.scopedCommand ?? install?.globalCommand ?? ''
+  const installCommandPreview = scopedInstallTarget
+    ? formatScopedCommandPreview(harness, install, versionPinValue)
+    : install?.globalCommand ?? ''
 
-  const hasExactScopeInstall =
-    effectiveInstallScope === 'workspace'
+  const hasExactScopedInstall =
+    scopedInstallTarget === 'workspace'
       ? Boolean(install?.workspaceInstalled)
-      : effectiveInstallScope === 'repo'
+      : scopedInstallTarget === 'repo'
         ? Boolean(install?.repoInstalled)
-        : Boolean(install?.globalInstalled)
+        : false
 
-  const confirmKey = `${harness.id}:${effectiveInstallScope}`
-  const awaitingUninstallConfirm = read(confirmUninstallAtom) === confirmKey
+  const confirmKey = `${harness.id}:${scopedInstallTarget ?? 'global'}`
+  const awaitingInstallConfirm = Boolean(scopedInstallTarget) && read(confirmInstallAtom) === confirmKey
+  const awaitingUninstallConfirm =
+    Boolean(scopedInstallTarget) && read(confirmUninstallAtom) === confirmKey
   const uninstallButtonLabel =
-    effectiveInstallScope === 'workspace'
-      ? 'Uninstall from Worktree'
-      : effectiveInstallScope === 'repo'
-        ? 'Uninstall from Repo'
-        : 'Uninstall'
+    scopedInstallTarget === 'workspace' ? 'Uninstall from Worktree' : 'Uninstall from Repo'
+
+  const advancedCount =
+    (draft.reasoningEffort ? 1 : 0) +
+    (draft.extraArgs.trim() ? 1 : 0) +
+    (parseExtraEnv(draft.extraEnvText) ? 1 : 0)
 
   const summary =
     route && route.mode === 'local'
       ? `${routeEngineName} · ${route.modelId}${sourceSuffix}${install && !install.installed ? ' · CLI missing' : ''}`
       : install && !install.installed
-        ? 'Missing CLI · expand to install'
+        ? 'Missing CLI · expand for install options'
         : configFile?.catalogModelCount
           ? `Cloud / Default · ${configFile.catalogModelCount} Bot models synced`
           : configFile?.exists
@@ -1319,27 +1599,89 @@ function HarnessItem({
                   <Stack gap="xs">
                     <Text size="xs" weight="medium">
                       {harness.name} CLI is not installed yet
-                      {scope !== 'global' && !harness.install.supportsScopedInstall
-                        ? ' (official installer installs globally)'
+                      {scopedInstallTarget
+                        ? ` — isolated pinned install available for this ${scopedInstallTarget === 'workspace' ? 'worktree' : 'repo'}`
                         : ''}
                     </Text>
-                    {installCommandPreview ? (
-                      <Text size="xs" muted>
-                        <Code>{installCommandPreview}</Code>
-                      </Text>
-                    ) : null}
-                    <Row gap="xs" wrap>
-                      <Button
-                        variant="solid"
-                        tone="warning"
-                        size="sm"
-                        icon="download"
-                        disabled={busyKey !== null}
-                        onPress={() => installMissingHarness(snap, harness, scope)}
-                      >
-                        {busyKey === `install:${harness.id}` ? 'Installing…' : installButtonLabel}
-                      </Button>
-                    </Row>
+                    {scopedInstallTarget ? (
+                      <>
+                        <Input
+                          label="Pinned Version"
+                          placeholder={install.pinnedVersion ?? 'e.g. 1.0.0'}
+                          value={versionPinValue}
+                          onChange={(val) =>
+                            update(installVersionDraftsAtom, (prev) => ({
+                              ...prev,
+                              [harness.id]: val
+                            }))
+                          }
+                        />
+                        {installCommandPreview ? (
+                          <Text size="xs" muted>
+                            <Code>{installCommandPreview}</Code>
+                          </Text>
+                        ) : null}
+                        <Row gap="xs" wrap>
+                          {awaitingInstallConfirm ? (
+                            <>
+                              <Button
+                                variant="solid"
+                                tone="warning"
+                                size="sm"
+                                icon="download"
+                                disabled={busyKey !== null || !versionPinValue.trim()}
+                                onPress={() =>
+                                  installMissingHarness(
+                                    snap,
+                                    harness,
+                                    scopedInstallTarget,
+                                    versionPinValue
+                                  )
+                                }
+                              >
+                                {busyKey === `install:${harness.id}`
+                                  ? 'Installing…'
+                                  : 'Confirm Pinned Install'}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyKey !== null}
+                                onPress={() => set(confirmInstallAtom, null)}
+                              >
+                                Cancel
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              variant="solid"
+                              tone="warning"
+                              size="sm"
+                              icon="download"
+                              disabled={busyKey !== null}
+                              onPress={() => set(confirmInstallAtom, confirmKey)}
+                            >
+                              {busyKey === `install:${harness.id}`
+                                ? 'Installing…'
+                                : installButtonLabel}
+                            </Button>
+                          )}
+                        </Row>
+                      </>
+                    ) : (
+                      <>
+                        {installCommandPreview ? (
+                          <Text size="xs" muted>
+                            <Code>{installCommandPreview}</Code>
+                          </Text>
+                        ) : null}
+                        <Text size="xs" muted>
+                          {harness.install.supportsScopedInstall
+                            ? 'Run this command in your terminal to install globally, or switch Routing Scope to This repo / This worktree for an isolated pinned install.'
+                            : 'Official upstream installer — run this command in your own terminal.'}
+                        </Text>
+                      </>
+                    )}
                   </Stack>
                 </Box>
               ) : null}
@@ -1360,7 +1702,7 @@ function HarnessItem({
                         const nextEng = snap.engines.find((e) => e.engine.id === nextEngineId)
                         const sortedNext = sortModels(snap, nextEngineId, nextEng?.models ?? [])
                         const first = sortedNext[0]
-                        patchHarnessDraft(harness.id, draft, {
+                        patchHarnessDraft(draftKey, draft, {
                           engineId: nextEngineId,
                           modelId: first?.id ?? '',
                           customModelId: '',
@@ -1379,7 +1721,7 @@ function HarnessItem({
                       size="sm"
                       variant="outline"
                       disabled={busyKey === `discover:${draft.engineId}`}
-                      onPress={() => discoverEngineModels(draft.engineId, harness.id)}
+                      onPress={() => discoverEngineModels(draft.engineId, draftKey)}
                     />
                   </Box>
                 </Box>
@@ -1392,10 +1734,10 @@ function HarnessItem({
                       options={modelOptions}
                       onChange={(val) => {
                         if (val === '__custom__') {
-                          patchHarnessDraft(harness.id, draft, { modelId: '' })
+                          patchHarnessDraft(draftKey, draft, { modelId: '' })
                         } else {
                           const matched = discoveredModels.find((m) => m.id === val)
-                          patchHarnessDraft(harness.id, draft, {
+                          patchHarnessDraft(draftKey, draft, {
                             modelId: val,
                             customModelId: '',
                             ...(matched?.contextLength
@@ -1435,7 +1777,7 @@ function HarnessItem({
                     label="Custom Model ID"
                     placeholder="e.g. qwen3-coder:30b or mlx-community/Qwen3-Coder"
                     value={draft.customModelId}
-                    onChange={(val) => patchHarnessDraft(harness.id, draft, { customModelId: val })}
+                    onChange={(val) => patchHarnessDraft(draftKey, draft, { customModelId: val })}
                   />
                 ) : null}
 
@@ -1447,9 +1789,56 @@ function HarnessItem({
                     label: formatContextLabel(n)
                   }))}
                   onChange={(val) =>
-                    patchHarnessDraft(harness.id, draft, { contextLength: Number(val) || 65536 })
+                    patchHarnessDraft(draftKey, draft, { contextLength: Number(val) || 65536 })
                   }
                 />
+
+                <Box background="muted" border radius="sm" paddingX="sm" paddingY="xs">
+                  <Collapsible
+                    title={
+                      advancedCount > 0
+                        ? `Advanced launch options (${advancedCount})`
+                        : 'Advanced launch options'
+                    }
+                    description="Reasoning effort, extra CLI flags & env vars"
+                  >
+                    <Stack gap="sm">
+                      <Select
+                        label="Reasoning Effort"
+                        value={draft.reasoningEffort || 'default'}
+                        options={[
+                          { value: 'default', label: 'Default (harness default)' },
+                          { value: 'low', label: 'Low' },
+                          { value: 'medium', label: 'Medium' },
+                          { value: 'high', label: 'High' },
+                          { value: 'max', label: 'Max' }
+                        ]}
+                        onChange={(val) =>
+                          patchHarnessDraft(draftKey, draft, {
+                            reasoningEffort: (val === 'default' ? '' : val) as '' | ReasoningEffort
+                          })
+                        }
+                      />
+                      <Input
+                        label="Extra CLI Args"
+                        placeholder="e.g. --max-turns 20 --verbose"
+                        value={draft.extraArgs}
+                        onChange={(val) =>
+                          patchHarnessDraft(draftKey, draft, { extraArgs: val })
+                        }
+                      />
+                      <Textarea
+                        label="Extra Env Vars (KEY=VALUE per line)"
+                        rows={2}
+                        placeholder="CUSTOM_FLAG=1"
+                        value={draft.extraEnvText}
+                        onChange={(val) =>
+                          patchHarnessDraft(draftKey, draft, { extraEnvText: val })
+                        }
+                      />
+                    </Stack>
+                  </Collapsible>
+                </Box>
               </Stack>
 
               {/* Action group — one primary solid fill, neutral peers */}
@@ -1505,22 +1894,51 @@ function HarnessItem({
                       Sync File
                     </Button>
                   ) : null}
-                  {install?.installed &&
-                  scope !== 'global' &&
-                  harness.install.supportsScopedInstall &&
-                  !hasExactScopeInstall ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      icon="download"
-                      tooltip={`Install isolated ${harness.name} CLI for this ${scope === 'repo' ? 'repo' : 'worktree'}`}
-                      disabled={busyKey !== null}
-                      onPress={() => installMissingHarness(snap, harness, scope)}
-                    >
-                      {busyKey === `install:${harness.id}` ? 'Installing…' : installButtonLabel}
-                    </Button>
+                  {install?.installed && scopedInstallTarget && !hasExactScopedInstall ? (
+                    awaitingInstallConfirm ? (
+                      <>
+                        <Button
+                          variant="solid"
+                          tone="warning"
+                          size="sm"
+                          icon="download"
+                          disabled={busyKey !== null || !versionPinValue.trim()}
+                          onPress={() =>
+                            installMissingHarness(
+                              snap,
+                              harness,
+                              scopedInstallTarget,
+                              versionPinValue
+                            )
+                          }
+                        >
+                          {busyKey === `install:${harness.id}`
+                            ? 'Installing…'
+                            : `Confirm ${versionPinValue.trim() ? `@${versionPinValue.trim()}` : 'Install'}`}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyKey !== null}
+                          onPress={() => set(confirmInstallAtom, null)}
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        icon="download"
+                        tooltip={`Install isolated pinned ${harness.name} CLI for this ${scopedInstallTarget === 'repo' ? 'repo' : 'worktree'}`}
+                        disabled={busyKey !== null}
+                        onPress={() => set(confirmInstallAtom, confirmKey)}
+                      >
+                        {busyKey === `install:${harness.id}` ? 'Installing…' : installButtonLabel}
+                      </Button>
+                    )
                   ) : null}
-                  {hasExactScopeInstall ? (
+                  {scopedInstallTarget && hasExactScopedInstall ? (
                     awaitingUninstallConfirm ? (
                       <>
                         <Button
@@ -1529,7 +1947,7 @@ function HarnessItem({
                           size="sm"
                           icon="delete"
                           disabled={busyKey !== null}
-                          onPress={() => uninstallHarness(snap, harness, effectiveInstallScope)}
+                          onPress={() => uninstallHarness(snap, harness, scopedInstallTarget)}
                         >
                           {busyKey === `uninstall:${harness.id}`
                             ? 'Uninstalling…'
@@ -1550,19 +1968,9 @@ function HarnessItem({
                         tone="danger"
                         size="sm"
                         icon="delete"
-                        tooltip={
-                          effectiveInstallScope === 'global'
-                            ? `Uninstall global ${harness.name} CLI`
-                            : `Uninstall ${effectiveInstallScope === 'repo' ? 'repo' : 'worktree'}-scoped ${harness.name} CLI`
-                        }
+                        tooltip={`Uninstall ${scopedInstallTarget === 'repo' ? 'repo' : 'worktree'}-scoped ${harness.name} CLI from ~/.orca-switchboard/tools/`}
                         disabled={busyKey !== null}
-                        onPress={() => {
-                          if (effectiveInstallScope === 'global') {
-                            set(confirmUninstallAtom, confirmKey)
-                          } else {
-                            void uninstallHarness(snap, harness, effectiveInstallScope)
-                          }
-                        }}
+                        onPress={() => set(confirmUninstallAtom, confirmKey)}
                       >
                         {busyKey === `uninstall:${harness.id}`
                           ? 'Uninstalling…'
@@ -1665,7 +2073,7 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
   }
 
   const backupEngineOptions = [
-    { value: '', label: 'Select a backup engine…' },
+    { value: '__none__', label: 'Select a backup engine…' },
     ...snap.engines
       .filter((e) => e.engine.enabled)
       .map((e) => ({
@@ -1756,9 +2164,11 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
               <Stack gap="xs">
                 <Select
                   label="Backup Engine"
-                  value={fallback.backupEngineId}
+                  value={fallback.backupEngineId || '__none__'}
                   options={backupEngineOptions}
-                  onChange={(val) => updateFallbackPolicy({ backupEngineId: val })}
+                  onChange={(val) =>
+                    updateFallbackPolicy({ backupEngineId: val === '__none__' ? '' : val })
+                  }
                 />
                 <Box direction="row" align="end" gap="xs">
                   <Box grow minWidth={0}>
@@ -1786,6 +2196,153 @@ function HarnessesTab({ snap }: { snap: PluginSnapshot }) {
                 </Box>
               </Stack>
             ) : null}
+          </Stack>
+        </Collapsible>
+      </Box>
+
+      {/* Saved Switchboard Presets (with Command Palette slots 1–3) */}
+      <Box background="card" border radius="md" paddingX="sm" paddingY="xs">
+        <Collapsible
+          title={`Saved Presets (${(snap.presets ?? []).length})`}
+          description="Save & apply multi-harness route profiles (slots #1–#3 in Command Palette)"
+        >
+          <Stack gap="sm">
+            <Stack gap="xs">
+              <Box direction="row" align="end" gap="xs">
+                <Box grow minWidth={0}>
+                  <Input
+                    label="New Preset Name"
+                    placeholder="e.g. Fast Local, Deep Review, Travel"
+                    value={read(presetNameDraftAtom)}
+                    onChange={(val) => set(presetNameDraftAtom, val)}
+                    onSubmit={() => saveCurrentAsPreset()}
+                  />
+                </Box>
+                <Box shrink={false}>
+                  <Button
+                    variant="solid"
+                    tone="accent"
+                    size="sm"
+                    icon="add"
+                    disabled={busyKey !== null || !read(presetNameDraftAtom).trim()}
+                    onPress={() => saveCurrentAsPreset()}
+                  >
+                    Save
+                  </Button>
+                </Box>
+              </Box>
+              <Switch
+                label="Include offline fallback policy"
+                checked={read(presetIncludeFallbackAtom)}
+                onChange={(checked) => set(presetIncludeFallbackAtom, checked)}
+              />
+            </Stack>
+
+            {(snap.presets ?? []).length === 0 ? (
+              <Text size="xs" muted>
+                No presets saved yet. Configure your global harness routes above and save them as a
+                one-click profile.
+              </Text>
+            ) : (
+              <Stack gap="xs">
+                {(snap.presets ?? []).map((preset, idx) => {
+                  const routeCount = Object.values(preset.routes).filter(
+                    (r) => r.mode === 'local'
+                  ).length
+                  const isRenaming = read(renamingPresetIdAtom) === preset.id
+                  const slotLabel = idx < 3 ? `#${idx + 1}` : null
+                  return (
+                    <Box
+                      key={preset.id}
+                      background="muted"
+                      border
+                      radius="sm"
+                      padding="xs"
+                    >
+                      <Stack gap="xs">
+                        {isRenaming ? (
+                          <Row gap="xs" align="end">
+                            <Box grow minWidth={0}>
+                              <Input
+                                label="Rename Preset"
+                                value={read(renamePresetValueAtom)}
+                                onChange={(val) => set(renamePresetValueAtom, val)}
+                                onSubmit={() =>
+                                  renameSavedPreset(preset.id, read(renamePresetValueAtom))
+                                }
+                              />
+                            </Box>
+                            <Button
+                              variant="solid"
+                              tone="accent"
+                              size="xs"
+                              disabled={busyKey !== null}
+                              onPress={() =>
+                                renameSavedPreset(preset.id, read(renamePresetValueAtom))
+                              }
+                            >
+                              Save
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onPress={() => set(renamingPresetIdAtom, null)}
+                            >
+                              Cancel
+                            </Button>
+                          </Row>
+                        ) : (
+                          <Row justify="between" align="center" gap="xs" wrap>
+                            <Row gap="xs" align="center" wrap>
+                              {slotLabel ? <Badge tone="accent">{slotLabel}</Badge> : null}
+                              <Text size="sm" weight="medium">
+                                {preset.name}
+                              </Text>
+                              <Text size="xs" muted>
+                                {routeCount} route{routeCount === 1 ? '' : 's'}
+                                {preset.fallbackPolicy ? ' · fallback' : ''}
+                              </Text>
+                            </Row>
+                            <Row gap="xs" align="center">
+                              <Button
+                                variant="outline"
+                                tone="accent"
+                                size="xs"
+                                icon="play"
+                                disabled={busyKey !== null}
+                                onPress={() => applySavedPreset(preset)}
+                              >
+                                Apply
+                              </Button>
+                              <IconButton
+                                icon="edit"
+                                label={`Rename preset ${preset.name}`}
+                                size="xs"
+                                variant="ghost"
+                                disabled={busyKey !== null}
+                                onPress={() => {
+                                  set(renamingPresetIdAtom, preset.id)
+                                  set(renamePresetValueAtom, preset.name)
+                                }}
+                              />
+                              <IconButton
+                                icon="delete"
+                                label={`Delete preset ${preset.name}`}
+                                size="xs"
+                                variant="ghost"
+                                tone="danger"
+                                disabled={busyKey !== null}
+                                onPress={() => deleteSavedPreset(preset)}
+                              />
+                            </Row>
+                          </Row>
+                        )}
+                      </Stack>
+                    </Box>
+                  )
+                })}
+              </Stack>
+            )}
           </Stack>
         </Collapsible>
       </Box>
@@ -1861,7 +2418,12 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
   const isBusy =
     busyKey === `engine:${engine.id}` ||
     busyKey === `engine-rm:${engine.id}` ||
-    busyKey === `discover:${engine.id}`
+    busyKey === `discover:${engine.id}` ||
+    busyKey === `secret:${engine.id}` ||
+    busyKey === `smoke:${engine.id}`
+  const smokeResult = read(smokeTestsAtom)[engine.id] ?? null
+  const secretInput = read(engineSecretInputsAtom)[engine.id] ?? ''
+  const vramLabel = formatVramBytes(status.vramUsedBytes)
 
   const statusTone: Tone = !engine.enabled
     ? 'neutral'
@@ -1946,7 +2508,7 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
         {expanded ? (
           <Box paddingX="xs" paddingY="xs">
             <Stack gap="md">
-              {/* Status & discovery trigger */}
+              {/* Status, VRAM & discovery/smoke-test triggers */}
               <Row justify="between" align="center" wrap gap="xs">
                 <Row gap="xs" align="center" wrap>
                   <Badge tone={statusTone}>{statusBadgeText}</Badge>
@@ -1957,20 +2519,83 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
                         ? 'Anthropic API'
                         : 'OpenAI API'}
                   </Badge>
-                  {status.authSource === 'local-config' ? (
+                  {vramLabel ? <Badge tone="accent">{vramLabel}</Badge> : null}
+                  {engine.hasSecretKey || status.authSource === 'secret' ? (
+                    <Badge tone="success">Encrypted key</Badge>
+                  ) : status.authSource === 'local-config' ? (
                     <Badge tone="neutral">Auto-auth</Badge>
                   ) : null}
                 </Row>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  icon="search"
-                  disabled={isBusy}
-                  onPress={() => discoverEngineModels(engine.id)}
-                >
-                  Discover
-                </Button>
+                <Row gap="xs" align="center">
+                  {status.online ? (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      icon="activity"
+                      tooltip="Send a 1-token smoke-test to verify auth, latency, and API compatibility"
+                      disabled={isBusy}
+                      onPress={() => runEngineSmokeTest(engine, activeModels[0]?.id)}
+                    >
+                      {busyKey === `smoke:${engine.id}` ? 'Testing…' : 'Test'}
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    icon="search"
+                    disabled={isBusy}
+                    onPress={() => discoverEngineModels(engine.id)}
+                  >
+                    Discover
+                  </Button>
+                </Row>
               </Row>
+
+              {/* Inline smoke-test result */}
+              {smokeResult ? (
+                <Callout tone={smokeResult.ok ? 'success' : 'danger'}>
+                  <Box direction="row" justify="between" align="center" gap="xs">
+                    <Box grow minWidth={0}>
+                      <Stack gap="xs">
+                        <Text size="xs" weight="medium">
+                          {smokeResult.message}
+                        </Text>
+                        <Row gap="xs" wrap>
+                          {smokeResult.latencyMs !== null ? (
+                            <Badge tone="neutral">{smokeResult.latencyMs}ms</Badge>
+                          ) : null}
+                          {typeof smokeResult.openaiOk === 'boolean' ? (
+                            <Badge tone={smokeResult.openaiOk ? 'success' : 'danger'}>
+                              OpenAI {smokeResult.openaiOk ? 'OK' : smokeResult.openaiStatus ?? 'err'}
+                            </Badge>
+                          ) : null}
+                          {typeof smokeResult.anthropicOk === 'boolean' ? (
+                            <Badge tone={smokeResult.anthropicOk ? 'success' : 'danger'}>
+                              Anthropic{' '}
+                              {smokeResult.anthropicOk ? 'OK' : smokeResult.anthropicStatus ?? 'err'}
+                            </Badge>
+                          ) : null}
+                        </Row>
+                      </Stack>
+                    </Box>
+                    <Box shrink={false}>
+                      <IconButton
+                        icon="close"
+                        label={`Dismiss smoke-test result for ${engine.name}`}
+                        size="xs"
+                        variant="ghost"
+                        onPress={() =>
+                          update(smokeTestsAtom, (prev) => {
+                            const next = { ...prev }
+                            delete next[engine.id]
+                            return next
+                          })
+                        }
+                      />
+                    </Box>
+                  </Box>
+                </Callout>
+              ) : null}
 
               {/* Auth warning when server returned 401/403 */}
               {status.online && status.authRequired ? (
@@ -2017,8 +2642,11 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
                           const mFav = isModelFav(snap, engine.id, m.id)
                           const metaParts: string[] = []
                           if (m.contextLength) metaParts.push(formatContextLabel(m.contextLength))
-                          if (m.loaded) metaParts.push('loaded')
+                          const mVram = formatVramBytes(m.vramBytes)
                           if (m.source === 'disk') metaParts.push('on disk')
+                          const lifecycleBusy =
+                            busyKey === `model-load:${engine.id}:${m.id}` ||
+                            busyKey === `model-unload:${engine.id}:${m.id}`
                           return (
                             <Box
                               key={m.id}
@@ -2035,6 +2663,34 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
                                 listLabel={`${m.id} model`}
                                 actions={
                                   <Row gap="xs" align="center">
+                                    {m.loaded ? <Badge tone="success">Loaded</Badge> : null}
+                                    {mVram ? <Badge tone="accent">{mVram}</Badge> : null}
+                                    {status.online && status.supportsLifecycle ? (
+                                      <IconButton
+                                        icon={m.loaded ? 'stop' : 'play'}
+                                        label={
+                                          m.loaded
+                                            ? `Unload ${m.id} from memory`
+                                            : `Load ${m.id} into memory`
+                                        }
+                                        tooltip={
+                                          m.loaded
+                                            ? 'Unload model from memory'
+                                            : 'Preload model into memory'
+                                        }
+                                        size="xs"
+                                        variant={m.loaded ? 'outline' : 'ghost'}
+                                        tone={m.loaded ? 'warning' : 'success'}
+                                        disabled={lifecycleBusy}
+                                        onPress={() =>
+                                          loadOrUnloadModel(
+                                            engine.id,
+                                            m.id,
+                                            m.loaded ? 'unload' : 'load'
+                                          )
+                                        }
+                                      />
+                                    ) : null}
                                     <IconButton
                                       icon="star"
                                       label={mFav ? `Unfavourite ${m.id}` : `Favourite ${m.id}`}
@@ -2157,17 +2813,45 @@ function EngineItem({ snap, status }: { snap: PluginSnapshot; status: EngineStat
                       }
                     />
 
-                    <Input
-                      label="API Key / Auth Token (optional)"
-                      type="password"
-                      value={draft.apiKey}
-                      placeholder={
-                        status.authSource === 'local-config'
-                          ? 'Auto-loaded from local config (override here)'
-                          : 'Optional API key'
-                      }
-                      onChange={(val) => patchEngineDraft(engine, { apiKey: val })}
-                    />
+                    <Stack gap="xs">
+                      <Input
+                        label="API Key (OS Keyring, encrypted)"
+                        type="password"
+                        value={secretInput}
+                        placeholder={
+                          engine.hasSecretKey
+                            ? 'Encrypted key stored — enter new key to replace'
+                            : status.authSource === 'local-config'
+                              ? 'Auto-loaded from local config (override here)'
+                              : 'Enter API key to store encrypted'
+                        }
+                        onChange={(val) =>
+                          update(engineSecretInputsAtom, (prev) => ({ ...prev, [engine.id]: val }))
+                        }
+                      />
+                      <Row gap="xs" wrap>
+                        <Button
+                          variant="outline"
+                          tone="accent"
+                          size="xs"
+                          disabled={isBusy || !secretInput.trim()}
+                          onPress={() => saveEngineSecretKey(engine, secretInput)}
+                        >
+                          {busyKey === `secret:${engine.id}` ? 'Saving Key…' : 'Save Key'}
+                        </Button>
+                        {engine.hasSecretKey ? (
+                          <Button
+                            variant="ghost"
+                            tone="danger"
+                            size="xs"
+                            disabled={isBusy}
+                            onPress={() => saveEngineSecretKey(engine, null)}
+                          >
+                            Clear Key
+                          </Button>
+                        ) : null}
+                      </Row>
+                    </Stack>
 
                     <Row gap="xs" wrap>
                       <Button
@@ -2215,6 +2899,26 @@ function EnginesTab({ snap }: { snap: PluginSnapshot }) {
   const orderedEngines = sortEngines(snap, snap.engines)
   const activeEngines = orderedEngines.filter((s) => isEngineActive(snap, s))
   const inactiveEngines = orderedEngines.filter((s) => !isEngineActive(snap, s))
+  const bridge: BridgeStatus = snap.bridge ?? EMPTY_BRIDGE_STATUS
+  const openAiCompatibleAll = orderedEngines.filter(
+    (e) => e.engine.apiSupport === 'openai' || e.engine.apiSupport === 'both'
+  )
+  const openAiCompatibleEnabled = openAiCompatibleAll.filter((e) => e.engine.enabled)
+  const bridgeCandidates =
+    openAiCompatibleEnabled.length > 0 ? openAiCompatibleEnabled : openAiCompatibleAll
+  const bridgeEngineOptions = bridgeCandidates.map((e) => ({
+    value: e.engine.id,
+    label: `${e.engine.name} (${e.online ? 'online' : 'offline'}${e.engine.apiSupport === 'openai' ? ' · OpenAI-only' : ''})`
+  }))
+  const openAiPreferred =
+    bridgeCandidates.find((e) => e.engine.apiSupport === 'openai') ?? bridgeCandidates[0]
+  const rawSelectedBridgeEngineId =
+    read(bridgeTargetDraftAtom) ?? bridge.targetEngineId ?? openAiPreferred?.engine.id ?? ''
+  const selectedBridgeEngineId = bridgeEngineOptions.some(
+    (opt) => opt.value === rawSelectedBridgeEngineId
+  )
+    ? rawSelectedBridgeEngineId
+    : bridgeEngineOptions[0]?.value ?? ''
 
   return (
     <Stack gap="md">
@@ -2246,6 +2950,105 @@ function EnginesTab({ snap }: { snap: PluginSnapshot }) {
           </Collapsible>
         </Box>
       ) : null}
+
+      {/* Opt-in localhost Anthropic <-> OpenAI compatibility bridge for Claude Code */}
+      <Box
+        background="card"
+        border={bridge.running ? 'success' : true}
+        radius="md"
+        paddingX="sm"
+        paddingY="xs"
+      >
+        <Collapsible
+          title={`Anthropic ↔ OpenAI Bridge · ${bridge.running ? 'Running' : 'Off'}`}
+          description="Opt-in 127.0.0.1 proxy for Claude Code on OpenAI-only engines"
+        >
+          <Stack gap="sm">
+            <Text size="xs" muted>
+              Translates Anthropic <Code>/v1/messages</Code> (including streaming SSE and tool calls)
+              to OpenAI <Code>/v1/chat/completions</Code> on loopback <Code>127.0.0.1</Code>.
+              Disabled by default; stops cleanly when the plugin unloads.
+            </Text>
+            <Select
+              label="Target OpenAI Engine"
+              value={selectedBridgeEngineId || '__none__'}
+              disabled={bridgeEngineOptions.length === 0}
+              options={
+                bridgeEngineOptions.length > 0
+                  ? bridgeEngineOptions
+                  : [{ value: '__none__', label: 'No OpenAI-compatible engines configured' }]
+              }
+              onChange={(val) => {
+                if (val !== '__none__') set(bridgeTargetDraftAtom, val)
+              }}
+            />
+            {bridge.running && bridge.url ? (
+              <KeyValue
+                label="Bridge runtime status"
+                items={[
+                  { label: 'Listen URL', value: bridge.url, code: true, tone: 'success' },
+                  {
+                    label: 'Upstream',
+                    value: bridge.targetEngineName ?? bridge.targetEngineId ?? '—'
+                  },
+                  {
+                    label: 'Requests',
+                    value:
+                      bridge.lastLatencyMs !== null
+                        ? `${bridge.requestCount} (last ${bridge.lastLatencyMs}ms)`
+                        : String(bridge.requestCount)
+                  }
+                ]}
+              />
+            ) : null}
+            {bridge.lastError ? (
+              <Text size="xs" tone="warning">
+                Last error: {bridge.lastError}
+              </Text>
+            ) : null}
+            <Row gap="xs" wrap>
+              {bridge.running ? (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    icon="refresh"
+                    disabled={
+                      busyKey !== null || bridgeEngineOptions.length === 0 || !selectedBridgeEngineId
+                    }
+                    onPress={() => configureBridge(true, selectedBridgeEngineId)}
+                  >
+                    Update Target
+                  </Button>
+                  <Button
+                    variant="solid"
+                    tone="danger"
+                    size="sm"
+                    icon="stop"
+                    disabled={busyKey !== null}
+                    onPress={() => configureBridge(false)}
+                  >
+                    Stop Bridge
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="solid"
+                  tone="accent"
+                  size="sm"
+                  icon="play"
+                  disabled={
+                    busyKey !== null || bridgeEngineOptions.length === 0 || !selectedBridgeEngineId
+                  }
+                  onPress={() => configureBridge(true, selectedBridgeEngineId)}
+                >
+                  Enable Bridge
+                </Button>
+              )}
+            </Row>
+          </Stack>
+        </Collapsible>
+      </Box>
 
       <Box background="card" border radius="md" paddingX="sm" paddingY="xs">
         <Collapsible
@@ -2603,18 +3406,19 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
         <Stack gap="sm">
           <Row justify="between" align="center" wrap gap="xs">
             <Heading level={3}>Harness Switchboard</Heading>
-            <Badge tone="accent">v0.2.0</Badge>
+            <Badge tone="accent">v0.3.0</Badge>
           </Row>
           <Text size="xs" muted>
             Route any local inference engine into 18 coding agent harnesses, Orca Bots, and Native
-            Chat right from Orca&apos;s sidebar — no more hand-editing hidden JSON or TOML files.
+            Chat right from Orca&apos;s sidebar — with encrypted API keys, engine lifecycle
+            controls, saved presets, and an opt-in localhost Anthropic↔OpenAI bridge.
           </Text>
           <Row gap="xs" wrap>
             <Badge tone="neutral">{harnessCount} harnesses</Badge>
             <Badge tone="neutral">{engineCount}+ engines</Badge>
-            <Badge tone="success">Bots &amp; Chat</Badge>
-            <Badge tone="neutral">Offline fallback</Badge>
-            <Badge tone="neutral">Repo pinning</Badge>
+            <Badge tone="success">OS Keyring</Badge>
+            <Badge tone="neutral">Presets</Badge>
+            <Badge tone="neutral">Bridge</Badge>
           </Row>
         </Stack>
       </Box>
@@ -2632,50 +3436,50 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
 
         <FeatureCard
           icon="zap"
-          title="3-Tier Launch Routing (Worktree → Repo → Global)"
+          title="3-Tier Launch Routing + Presets & Knobs"
           badge="Zero-touch hook"
           badgeTone="accent"
-          body="Pin a local route globally, to an entire Git repository (persisting across fresh worktrees), or to a single worktree. Uses Orca's agent.launch.before hook to inject env vars, flags, and OPENCODE_CONFIG overlays."
+          body="Pin a local route globally, to a Git repository, or to a single worktree. Save named route presets (bound to Command Palette slots #1–#3) and pass per-route reasoning effort, extra CLI args, and extra env vars."
         />
 
         <FeatureCard
           icon="activity"
-          title="Health-Aware Offline Fallback"
-          badge="Pre-flight check"
-          badgeTone="warning"
-          body="Optional fast reachability check before launching an agent. If your local server is stopped, automatically fall back to Cloud / Default or a backup local engine and notify you immediately."
+          title="Engine Lifecycle, VRAM & Smoke-Tests"
+          badge="Live control"
+          badgeTone="success"
+          body="See live VRAM usage, load or unload models on Ollama, LM Studio, and oMLX directly from the sidebar, and run a 1-token completion smoke-test to verify auth, latency, and OpenAI/Anthropic compatibility."
+        />
+
+        <FeatureCard
+          icon="plug"
+          title="Opt-In Localhost Anthropic ↔ OpenAI Bridge"
+          badge="127.0.0.1 only"
+          badgeTone="neutral"
+          body="Enable a zero-dependency loopback bridge (off by default) to run Claude Code against OpenAI-only servers like MLX-LM or vLLM — supporting SSE streaming, tool_use/tool_result round-trips, and failover."
+        />
+
+        <FeatureCard
+          icon="settings"
+          title="Encrypted OS Keyring Secrets"
+          badge="secrets:own"
+          badgeTone="success"
+          body="API keys for LAN and remote endpoints are stored exclusively in Orca's OS keyring via orca.secrets — never persisted in plain plugin storage and never echoed back to the UI."
         />
 
         <FeatureCard
           icon="download"
-          title="Scoped Harness Installer (Global / Repo / Worktree)"
-          badge="Zero git noise"
+          title="Pinned Scoped Harness Installer"
+          badge="Explicit confirm"
           badgeTone="neutral"
-          body="Detects missing CLIs across all 18 harnesses and installs them at your selected scope (Global, This repo, or This worktree). Scoped npm/uv installs live under ~/.orca-switchboard/tools/ and are prepended to PATH automatically on launch."
+          body="Detects missing CLIs across all 18 harnesses. For Global or script-only harnesses, shows copyable official commands for your terminal. For Repo and Worktree scopes, offers explicitly confirmed version-pinned installs isolated under ~/.orca-switchboard/tools/ with clean uninstall."
         />
 
         <FeatureCard
           icon="file-text"
-          title="Safe Hidden Config File Sync"
+          title="Opt-In Safe Hidden Config File Sync"
           badge=".switchboard.bak"
           badgeTone="success"
-          body="Sync any local route directly to ~/.claude/settings.json, ~/.codex/config.toml, ~/.config/opencode/opencode.json, ~/.pi/agent/models.json, ~/.omp/agent/models.json, or Cline for external terminals and IDE extensions. Originals are backed up before the first edit."
-        />
-
-        <FeatureCard
-          icon="search"
-          title="Smart Engine & Model Discovery"
-          badge="Auto-auth"
-          badgeTone="neutral"
-          body="Auto-probes localhost servers, fingerprints shared :8000 ports (oMLX vs vLLM / vLLM-MLX), reads ~/.omlx/settings.json locally without storing secrets, auto-matches context limits up to 1M tokens, and falls back to disk models when oMLX is stopped."
-        />
-
-        <FeatureCard
-          icon="star"
-          title="Favourites, Decluttered Menus & Brand Icons"
-          badge="Clean UI"
-          badgeTone="neutral"
-          body="Pin your go-to harnesses, engines, and models with ☆, fold unused items into tidy drawers, and enjoy bundled light/dark MIT brand logos for harnesses, servers, and model families."
+          body="Hidden agent config files are never modified implicitly during launch unless you opt into autoSyncConfigFiles. Sync on demand to share local models with external terminals or IDE extensions — originals are backed up first."
         />
       </Stack>
 
@@ -2706,6 +3510,7 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
               { label: 'Refresh', value: 'Harness Switchboard: Refresh Inference Engines' },
               { label: 'Bots Catalog', value: 'Harness Switchboard: Publish Local Models to Orca Bots & Native Chat' },
               { label: 'Sync All', value: 'Harness Switchboard: Sync Active Harnesses to Config Files' },
+              { label: 'Presets', value: 'Harness Switchboard: Apply Saved Preset 1 / 2 / 3' },
               { label: 'Reset All', value: 'Harness Switchboard: Switch All Harnesses to Cloud / Default' },
               { label: 'Settings', value: 'Probe timeout · Default context · Auto-sync · Offline fallback' }
             ]}

@@ -17,7 +17,11 @@ declare module 'node:path' {
 
 declare module 'node:fs/promises' {
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
-  export function writeFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
+  export function writeFile(
+    path: string,
+    data: string,
+    options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
+  ): Promise<void>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function copyFile(src: string, dest: string): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
@@ -48,6 +52,49 @@ declare module 'node:child_process' {
     callback: (error: (Error & { code?: number | string }) | null, stdout: string, stderr: string) => void
   ): void
 }
+
+declare module 'node:http' {
+  export interface IncomingMessage {
+    method?: string
+    url?: string
+    headers: Record<string, string | string[] | undefined>
+    on(event: 'data', listener: (chunk: Uint8Array | string) => void): this
+    on(event: 'end', listener: () => void): this
+    on(event: 'error', listener: (err: Error) => void): this
+  }
+  export interface ServerResponse {
+    statusCode: number
+    headersSent: boolean
+    writableEnded: boolean
+    setHeader(name: string, value: string | string[]): void
+    writeHead(statusCode: number, headers?: Record<string, string>): this
+    write(chunk: string | Uint8Array): boolean
+    end(chunk?: string | Uint8Array): this
+  }
+  export interface Server {
+    listen(port: number, host: string, listeningListener?: () => void): this
+    close(callback?: (err?: Error) => void): this
+    closeAllConnections?(): void
+    address(): { port: number; address: string; family: string } | string | null
+    on(event: 'error', listener: (err: Error) => void): this
+  }
+  export function createServer(
+    requestListener: (req: IncomingMessage, res: ServerResponse) => void
+  ): Server
+}
+
+interface Buffer extends Uint8Array {
+  toString(encoding?: string): string
+}
+
+interface BufferConstructor {
+  from(value: string, encoding?: string): Buffer
+  from(value: Uint8Array): Buffer
+  concat(list: readonly Uint8Array[]): Buffer
+  isBuffer(obj: unknown): obj is Buffer
+}
+
+declare var Buffer: BufferConstructor
 
 declare const process: {
   readonly env: Record<string, string | undefined>

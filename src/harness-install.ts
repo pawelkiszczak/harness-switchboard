@@ -1,5 +1,9 @@
-// Worker-side coding agent harness detection & scoped installation (Global / Repo / Worktree).
-// Scoped installs live under ~/.orca-switchboard/tools/ so they never dirty Git worktrees.
+// Worker-side coding agent harness detection & scoped version-pinned installation.
+// Policy-compliant:
+// - Never executes remote `curl | bash` scripts or unpinned global installs (`npm -g`, `uv tool`, `pip --user`).
+// - Global & script-based CLIs display copyable official commands for the user to run in their own terminal.
+// - In-plugin installation is restricted to explicitly confirmed, version-pinned packages inside isolated
+//   scoped directories (~/.orca-switchboard/tools/{repos,workspaces}/<id>/<harness>) with one-click uninstall.
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -31,6 +35,17 @@ export interface HarnessInstallOptions {
 }
 
 const DEFAULT_INSTALL_TIMEOUT_MS = 180_000
+const PINNED_VERSION_RE = /^[0-9][0-9A-Za-z._+-]{0,63}$/
+
+export function validatePinnedVersion(raw: string | undefined): string {
+  const cleaned = (raw ?? '').trim()
+  if (!cleaned || !PINNED_VERSION_RE.test(cleaned)) {
+    throw new Error(
+      `An explicit pinned version (e.g. 1.2.3) is required for scoped installation; got '${cleaned || '(empty)'}'.`
+    )
+  }
+  return cleaned
+}
 
 function defaultRunCommand(
   file: string,
@@ -73,7 +88,7 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
 
 export function sanitizeScopeKey(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '')
-  if (!cleaned) return 'default'
+  if (!cleaned || /^\.+$/.test(cleaned)) return 'default'
   return cleaned.length > 80 ? `${cleaned.slice(0, 64)}_${cleaned.slice(-15)}` : cleaned
 }
 
@@ -151,44 +166,32 @@ async function findBinInDirs(bins: readonly string[], dirs: readonly string[]): 
   return null
 }
 
-async function findAllBinsInDirs(bins: readonly string[], dirs: readonly string[]): Promise<string[]> {
-  const exts = process.platform === 'win32' ? ['.cmd', '.exe', '.bat', ''] : ['']
-  const found: string[] = []
-  const seen = new Set<string>()
-  for (const dir of dirs) {
-    for (const bin of bins) {
-      for (const ext of exts) {
-        const candidate = path.join(dir, `${bin}${ext}`)
-        const resolved = path.resolve(candidate)
-        if (!seen.has(resolved) && (await isExecutableFile(candidate))) {
-          seen.add(resolved)
-          found.push(resolved)
-        }
-      }
-    }
-  }
-  return found
-}
-
 export function describeInstallCommands(
   harness: HarnessDefinition,
   hasUv: boolean
 ): { globalCommand: string; scopedCommand: string | null } {
   const spec = harness.install
+  const pin = spec.pinnedVersion
   if (spec.strategy === 'npm' && spec.packageName) {
+    const pinnedSpec = pin ? `${spec.packageName}@${pin}` : spec.packageName
     return {
-      globalCommand: `npm install -g ${spec.packageName}`,
-      scopedCommand: `npm install --prefix ~/.orca-switchboard/tools/<scope>/${harness.id} ${spec.packageName}`
+      globalCommand: `npm install -g ${pinnedSpec}`,
+      scopedCommand: pin
+        ? `npm install --prefix ~/.orca-switchboard/tools/<scope>/${harness.id} ${pinnedSpec}`
+        : null
     }
   }
   if (spec.strategy === 'python' && spec.packageName) {
+    const pinnedSpec = pin ? `${spec.packageName}==${pin}` : spec.packageName
     return {
       globalCommand: hasUv
-        ? `uv tool install ${spec.packageName}`
-        : `python3 -m pip install --user ${spec.packageName}`,
-      scopedCommand: hasUv
-        ? `uv venv && uv pip install ${spec.packageName}`
-        : `python3 -m venv && pip install ${spec.packageName}`
+        ? `uv tool install ${pinnedSpec}`
+        : `python3 -m pip install --user ${pinnedSpec}`,
+      scopedCommand: pin
+        ? hasUv
+          ? `uv venv && uv pip install ${pinnedSpec}`
+          : `python3 -m venv && pip install ${pinnedSpec}`
+        : null
     }
   }
   if (spec.strategy === 'script' && spec.scriptUrl) {
@@ -252,7 +255,8 @@ export async function inspectHarnessInstall(
     globalInstalled: Boolean(globalBin),
     repoInstalled: Boolean(repoBin),
     workspaceInstalled: Boolean(wsBin),
-    supportsScopedInstall: harness.install.supportsScopedInstall,
+    supportsScopedInstall: harness.install.supportsScopedInstall && Boolean(harness.install.pinnedVersion),
+    pinnedVersion: harness.install.pinnedVersion ?? null,
     globalCommand,
     scopedCommand
   }
@@ -303,20 +307,35 @@ export async function resolveScopedBinDirsForLaunch(
   return dirs
 }
 
-export async function installHarnessCli(
+/**
+ * Installs a strictly version-pinned npm or Python harness package into an isolated Repo or Worktree
+ * tool directory (~/.orca-switchboard/tools/{repos,workspaces}/<scopeId>/<harnessId>).
+ * Never runs remote `curl | bash` scripts or global package manager mutations.
+ */
+export async function installScopedHarnessCli(
   harnessId: string,
-  scope: RouteScope,
-  context: { repoId?: string; workspaceId?: string },
-  options?: HarnessInstallOptions
-): Promise<{ effectiveScope: RouteScope; command: string; message: string }> {
+  scope: 'repo' | 'workspace',
+  scopeId: string,
+  options: HarnessInstallOptions & { version?: string; confirmed: boolean }
+): Promise<{ effectiveScope: 'repo' | 'workspace'; command: string; message: string }> {
+  if (!options.confirmed) {
+    throw new Error('Explicit user confirmation is required before installing a scoped harness.')
+  }
   const def = findHarnessDefinition(harnessId)
   if (!def) {
     throw new Error(`Unknown harness '${harnessId}'`)
   }
+  const spec = def.install
+  if (!spec.supportsScopedInstall || spec.strategy === 'script' || !spec.packageName) {
+    throw new Error(
+      `${def.name} cannot be installed inside a scoped plugin directory. Run its official install command in your terminal.`
+    )
+  }
 
-  const homeDir = options?.homeDir ?? os.homedir()
-  const runCmd = options?.runCommandImpl ?? defaultRunCommand
-  const searchDirs = buildSearchPathDirs(homeDir, options?.pathEnv)
+  const version = validatePinnedVersion(options.version ?? spec.pinnedVersion)
+  const homeDir = options.homeDir ?? os.homedir()
+  const runCmd = options.runCommandImpl ?? defaultRunCommand
+  const searchDirs = buildSearchPathDirs(homeDir, options.pathEnv)
   const sep = process.platform === 'win32' ? ';' : ':'
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -324,65 +343,38 @@ export async function installHarnessCli(
     PATH: searchDirs.join(sep)
   }
 
-  const effectiveScope: RouteScope =
-    !def.install.supportsScopedInstall
-      ? 'global'
-      : scope === 'workspace' && context.workspaceId
-        ? 'workspace'
-        : scope === 'repo' && context.repoId
-          ? 'repo'
-          : 'global'
+  const dir = scopedToolDir(scope, scopeId, def.id, homeDir)
+  let dirExistedBefore = false
+  try {
+    await fs.access(dir)
+    dirExistedBefore = true
+  } catch {
+    dirExistedBefore = false
+  }
+  const hadValidBinBefore = dirExistedBefore
+    ? Boolean(await findBinInDirs(spec.bins, scopedBinDirsForToolDir(dir)))
+    : false
+  const scopeLabel = scope === 'repo' ? 'repository' : 'worktree'
 
-  const spec = def.install
+  try {
+    await fs.mkdir(dir, { recursive: true })
 
-  if (spec.strategy === 'npm' && spec.packageName) {
-    const npmBin = (await findBinInDirs(['npm'], searchDirs)) ?? 'npm'
-    if (effectiveScope === 'global') {
-      const args = ['install', '-g', spec.packageName]
-      await runCmd(npmBin, args, { env, timeoutMs: options?.timeoutMs })
+    if (spec.strategy === 'npm') {
+      const npmBin = (await findBinInDirs(['npm'], searchDirs)) ?? 'npm'
+      const pinnedSpec = `${spec.packageName}@${version}`
+      const args = ['install', '--no-audit', '--no-fund', '--prefix', dir, pinnedSpec]
+      await runCmd(npmBin, args, { env, timeoutMs: options.timeoutMs })
       return {
-        effectiveScope,
+        effectiveScope: scope,
         command: `npm ${args.join(' ')}`,
-        message: `Installed ${def.name} globally via npm.`
+        message: `Installed ${def.name} (${pinnedSpec}) for ${scopeLabel}.`
       }
     }
-    const scopeId = effectiveScope === 'workspace' ? context.workspaceId! : context.repoId!
-    const dir = scopedToolDir(effectiveScope, scopeId, def.id, homeDir)
-    await fs.mkdir(dir, { recursive: true })
-    const args = ['install', '--prefix', dir, spec.packageName]
-    await runCmd(npmBin, args, { env, timeoutMs: options?.timeoutMs })
-    return {
-      effectiveScope,
-      command: `npm ${args.join(' ')}`,
-      message: `Installed ${def.name} for ${effectiveScope === 'repo' ? 'repository' : 'worktree'}.`
-    }
-  }
 
-  if (spec.strategy === 'python' && spec.packageName) {
+    // Python (uv or stdlib venv + pip)
     const uvBin = await findBinInDirs(['uv'], searchDirs)
     const pyBin = (await findBinInDirs(['python3', 'python'], searchDirs)) ?? 'python3'
-
-    if (effectiveScope === 'global') {
-      if (uvBin) {
-        const args = ['tool', 'install', spec.packageName]
-        await runCmd(uvBin, args, { env, timeoutMs: options?.timeoutMs })
-        return {
-          effectiveScope,
-          command: `uv ${args.join(' ')}`,
-          message: `Installed ${def.name} globally via uv tool.`
-        }
-      }
-      const args = ['-m', 'pip', 'install', '--user', spec.packageName]
-      await runCmd(pyBin, args, { env, timeoutMs: options?.timeoutMs })
-      return {
-        effectiveScope,
-        command: `python3 ${args.join(' ')}`,
-        message: `Installed ${def.name} globally via pip.`
-      }
-    }
-
-    const scopeId = effectiveScope === 'workspace' ? context.workspaceId! : context.repoId!
-    const dir = scopedToolDir(effectiveScope, scopeId, def.id, homeDir)
+    const pinnedSpec = `${spec.packageName}==${version}`
     const venvDir = path.join(dir, '.venv')
     const venvPython =
       process.platform === 'win32'
@@ -393,149 +385,53 @@ export async function installHarnessCli(
         ? path.join(venvDir, 'Scripts', 'pip.exe')
         : path.join(venvDir, 'bin', 'pip')
 
-    await fs.mkdir(dir, { recursive: true })
     if (uvBin) {
-      await runCmd(uvBin, ['venv', venvDir], { env, timeoutMs: options?.timeoutMs })
-      await runCmd(uvBin, ['pip', 'install', '--python', venvPython, spec.packageName], {
+      await runCmd(uvBin, ['venv', venvDir], { env, timeoutMs: options.timeoutMs })
+      await runCmd(uvBin, ['pip', 'install', '--python', venvPython, pinnedSpec], {
         env,
-        timeoutMs: options?.timeoutMs
+        timeoutMs: options.timeoutMs
       })
       return {
-        effectiveScope,
-        command: `uv venv ${venvDir} && uv pip install --python ${venvPython} ${spec.packageName}`,
-        message: `Installed ${def.name} for ${effectiveScope === 'repo' ? 'repository' : 'worktree'} via uv.`
+        effectiveScope: scope,
+        command: `uv venv ${venvDir} && uv pip install --python ${venvPython} ${pinnedSpec}`,
+        message: `Installed ${def.name} (${pinnedSpec}) for ${scopeLabel} via uv.`
       }
     }
 
-    await runCmd(pyBin, ['-m', 'venv', venvDir], { env, timeoutMs: options?.timeoutMs })
-    await runCmd(venvPip, ['install', spec.packageName], { env, timeoutMs: options?.timeoutMs })
+    await runCmd(pyBin, ['-m', 'venv', venvDir], { env, timeoutMs: options.timeoutMs })
+    await runCmd(venvPip, ['install', pinnedSpec], { env, timeoutMs: options.timeoutMs })
     return {
-      effectiveScope,
-      command: `python3 -m venv ${venvDir} && ${venvPip} install ${spec.packageName}`,
-      message: `Installed ${def.name} for ${effectiveScope === 'repo' ? 'repository' : 'worktree'} via venv.`
+      effectiveScope: scope,
+      command: `python3 -m venv ${venvDir} && ${venvPip} install ${pinnedSpec}`,
+      message: `Installed ${def.name} (${pinnedSpec}) for ${scopeLabel} via venv.`
     }
+  } catch (err) {
+    if (!dirExistedBefore || !hadValidBinBefore) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+    throw err
   }
-
-  if (spec.strategy === 'script' && spec.scriptUrl) {
-    if (process.platform === 'win32') {
-      throw new Error(
-        `${def.name}'s official installer script requires macOS, Linux, or WSL2. Install it manually on Windows.`
-      )
-    }
-    const scriptEnv = { ...env, ...(spec.scriptEnv ?? {}) }
-    const shellCmd = `set -o pipefail; curl -fsSL '${spec.scriptUrl}' | bash`
-    await runCmd('/bin/bash', ['-c', shellCmd], { env: scriptEnv, timeoutMs: options?.timeoutMs })
-    return {
-      effectiveScope: 'global',
-      command: `curl -fsSL '${spec.scriptUrl}' | bash`,
-      message: `Installed ${def.name} globally via official installer.`
-    }
-  }
-
-  throw new Error(`No install recipe configured for ${def.name}.`)
 }
 
-export async function uninstallHarnessCli(
+/**
+ * Removes a repo- or worktree-scoped harness install from ~/.orca-switchboard/tools/.
+ * Never modifies global system or user-wide packages.
+ */
+export async function uninstallScopedHarnessCli(
   harnessId: string,
-  scope: RouteScope,
-  context: { repoId?: string; workspaceId?: string },
-  options?: HarnessInstallOptions
-): Promise<{ effectiveScope: RouteScope; command: string; message: string }> {
+  scope: 'repo' | 'workspace',
+  scopeId: string,
+  homeDir: string = os.homedir()
+): Promise<{ effectiveScope: 'repo' | 'workspace'; command: string; message: string }> {
   const def = findHarnessDefinition(harnessId)
   if (!def) {
     throw new Error(`Unknown harness '${harnessId}'`)
   }
-
-  const homeDir = options?.homeDir ?? os.homedir()
-
-  if (scope === 'repo' || scope === 'workspace') {
-    const scopeId = scope === 'repo' ? context.repoId : context.workspaceId
-    if (!scopeId) {
-      throw new Error(`No active ${scope} selected to uninstall from.`)
-    }
-    const dir = scopedToolDir(scope, scopeId, def.id, homeDir)
-    await fs.rm(dir, { recursive: true, force: true })
-    return {
-      effectiveScope: scope,
-      command: `rm -rf ${dir}`,
-      message: `Uninstalled ${def.name} from ${scope === 'repo' ? 'repository' : 'worktree'}.`
-    }
-  }
-
-  // Global uninstall
-  const runCmd = options?.runCommandImpl ?? defaultRunCommand
-  const searchDirs = buildSearchPathDirs(homeDir, options?.pathEnv)
-  const sep = process.platform === 'win32' ? ';' : ':'
-  const env: Record<string, string | undefined> = {
-    ...process.env,
-    HOME: homeDir,
-    PATH: searchDirs.join(sep)
-  }
-  const spec = def.install
-
-  if (spec.strategy === 'npm' && spec.packageName) {
-    const npmBin = (await findBinInDirs(['npm'], searchDirs)) ?? 'npm'
-    const args = ['uninstall', '-g', spec.packageName]
-    await runCmd(npmBin, args, { env, timeoutMs: options?.timeoutMs })
-    return {
-      effectiveScope: 'global',
-      command: `npm ${args.join(' ')}`,
-      message: `Uninstalled ${def.name} globally via npm.`
-    }
-  }
-
-  if (spec.strategy === 'python' && spec.packageName) {
-    const uvBin = await findBinInDirs(['uv'], searchDirs)
-    const pyBin = (await findBinInDirs(['python3', 'python'], searchDirs)) ?? 'python3'
-    if (uvBin) {
-      try {
-        const args = ['tool', 'uninstall', spec.packageName]
-        await runCmd(uvBin, args, { env, timeoutMs: options?.timeoutMs })
-        return {
-          effectiveScope: 'global',
-          command: `uv ${args.join(' ')}`,
-          message: `Uninstalled ${def.name} globally via uv tool.`
-        }
-      } catch {
-        // Fall through to pip uninstall if package was installed outside uv tools.
-      }
-    }
-    const args = ['-m', 'pip', 'uninstall', '-y', spec.packageName]
-    await runCmd(pyBin, args, { env, timeoutMs: options?.timeoutMs })
-    return {
-      effectiveScope: 'global',
-      command: `python3 ${args.join(' ')}`,
-      message: `Uninstalled ${def.name} globally via pip.`
-    }
-  }
-
-  // Script-installed CLIs: unlink all matching binaries inside the user's home directory.
-  const allBins = await findAllBinsInDirs(spec.bins, searchDirs)
-  if (allBins.length === 0) {
-    return {
-      effectiveScope: 'global',
-      command: '',
-      message: `${def.name} is not installed globally.`
-    }
-  }
-  const normalizedHome = path.resolve(homeDir)
-  const removable = allBins.filter((b) => b.startsWith(`${normalizedHome}${path.sep}`))
-  const external = allBins.filter((b) => !b.startsWith(`${normalizedHome}${path.sep}`))
-  if (removable.length === 0) {
-    throw new Error(
-      `${def.name} is managed outside your home folder (${external.join(', ')}). Uninstall it with your system package manager (e.g. brew).`
-    )
-  }
-  for (const binPath of removable) {
-    await fs.unlink(binPath)
-  }
-  const suffix =
-    external.length > 0
-      ? ` (external copy remains at ${external.join(', ')} — uninstall via your package manager)`
-      : ''
+  const dir = scopedToolDir(scope, scopeId, def.id, homeDir)
+  await fs.rm(dir, { recursive: true, force: true })
   return {
-    effectiveScope: 'global',
-    command: `rm ${removable.join(' ')}`,
-    message: `Removed global ${def.name} binary (${removable.join(', ')})${suffix}.`
+    effectiveScope: scope,
+    command: `rm -rf ${dir}`,
+    message: `Uninstalled ${def.name} from ${scope === 'repo' ? 'repository' : 'worktree'}.`
   }
 }

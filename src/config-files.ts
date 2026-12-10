@@ -127,6 +127,33 @@ function stripManagedBlock(text: string, beginMarker: string, endMarker: string)
   return text.replace(re, '\n').replace(/^\n+/, '')
 }
 
+function stripTopLevelLocalTomlOverrides(text: string): string {
+  const lines = text.split('\n')
+  const firstTableIdx = lines.findIndex((line) => /^\s*\[/.test(line))
+  const searchEnd = firstTableIdx === -1 ? lines.length : firstTableIdx
+  const localProviderRe = /^\s*model_provider\s*=\s*(?:"local_[^"]*"|'local_[^']*')\s*(?:#.*)?$/
+  const topModelRe = /^\s*model\s*=\s*(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/
+
+  let matchedLocalProvider = false
+  for (let i = 0; i < searchEnd; i++) {
+    if (localProviderRe.test(lines[i])) {
+      matchedLocalProvider = true
+      break
+    }
+  }
+  if (!matchedLocalProvider) return text
+
+  const kept: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (i < searchEnd && (localProviderRe.test(lines[i]) || topModelRe.test(lines[i]))) {
+      continue
+    }
+    kept.push(lines[i])
+  }
+  const joined = kept.join('\n').replace(/^\n+/, '')
+  return joined ? `${joined.trimEnd()}\n` : ''
+}
+
 function upsertTopLevelTomlKey(text: string, key: string, valueLiteral: string): string {
   const lines = text.split('\n')
   const firstTableIdx = lines.findIndex((line) => /^\s*\[/.test(line))
@@ -610,7 +637,7 @@ export async function restoreHarnessConfigFile(
 
   if (def?.configFormat === 'toml') {
     const raw = await fs.readFile(configPath, 'utf8')
-    const cleaned = stripManagedBlock(raw, TOML_BEGIN, TOML_END)
+    const cleaned = stripTopLevelLocalTomlOverrides(stripManagedBlock(raw, TOML_BEGIN, TOML_END))
     await atomicWrite(configPath, cleaned)
     return {
       path: configPath,
@@ -710,6 +737,86 @@ export async function restoreHarnessConfigFile(
       path: configPath,
       action: 'cleared',
       message: 'Cleared local model overrides from Freehand config.'
+    }
+  }
+
+  if (canonicalId === 'cline') {
+    const json = await readJsonObject(configPath)
+    if (json.apiProvider === 'openai') delete json.apiProvider
+    delete json.openAiBaseUrl
+    delete json.openAiApiKey
+    delete json.openAiModelId
+    delete json.openAiModelInfo
+    delete json.localInference
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Cleared local model overrides from Cline settings.'
+    }
+  }
+
+  if (canonicalId === 'qwen') {
+    const json = await readJsonObject(configPath)
+    if (json.security && typeof json.security === 'object' && !Array.isArray(json.security)) {
+      const security = asObject(json.security)
+      if (security.auth && typeof security.auth === 'object' && !Array.isArray(security.auth)) {
+        const auth = asObject(security.auth)
+        if (auth.selectedType === 'openai') delete auth.selectedType
+        delete auth.apiKey
+        delete auth.baseUrl
+        if (Object.keys(auth).length === 0) delete security.auth
+        else security.auth = auth
+      }
+      if (Object.keys(security).length === 0) delete json.security
+      else json.security = security
+    }
+    if (json.model && typeof json.model === 'object' && !Array.isArray(json.model)) {
+      const model = asObject(json.model)
+      delete model.name
+      if (Object.keys(model).length === 0) delete json.model
+      else json.model = model
+    }
+    delete json.localInference
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Cleared local model overrides from Qwen settings.'
+    }
+  }
+
+  if (canonicalId === 'gemini') {
+    const json = await readJsonObject(configPath)
+    const hadLocal = Boolean(json.localInference)
+    delete json.localInference
+    if (hadLocal && json.model && typeof json.model === 'object' && !Array.isArray(json.model)) {
+      const model = asObject(json.model)
+      delete model.name
+      if (Object.keys(model).length === 0) delete json.model
+      else json.model = model
+    }
+    await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+    return {
+      path: configPath,
+      action: 'cleared',
+      message: 'Cleared local model overrides from Gemini settings.'
+    }
+  }
+
+  if (def?.configFormat === 'json') {
+    const json = await readJsonObject(configPath)
+    if (json.localInference && typeof json.localInference === 'object') {
+      delete json.localInference
+      delete json.model
+      delete json.baseUrl
+      delete json.apiKey
+      await atomicWrite(configPath, `${JSON.stringify(json, null, 2)}\n`)
+      return {
+        path: configPath,
+        action: 'cleared',
+        message: `Cleared local model overrides from ${path.basename(configPath)}.`
+      }
     }
   }
 

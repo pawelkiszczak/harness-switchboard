@@ -55,15 +55,15 @@ Open **Engines → Add Custom Endpoint** to add any local or LAN OpenAI-/Anthrop
 | Feature | What it does |
 | --- | --- |
 | **3-Tier Launch Routing** | Intercepts terminal agent launches via Orca's `agent.launch.before` hook with `Worktree → Repo → Global` precedence — pin a repo once and every new worktree inherits it. |
+| **Saved Presets & Launch Knobs** | Save and switch named multi-harness route profiles (bound to Command Palette slots `#1`–`#3`), and pass per-route reasoning effort (`low`/`medium`/`high`/`max`), extra CLI flags, and extra env vars. |
+| **Engine Lifecycle, VRAM & Smoke-Tests** | View live VRAM usage, load or unload models directly on **Ollama**, **LM Studio**, and **oMLX**, and run a 1-token completion smoke-test to verify auth, latency, and OpenAI/Anthropic compatibility. |
+| **Encrypted OS Keyring Secrets** | Stores LAN/remote engine API keys exclusively in Orca's OS keyring (`secrets:own` / `orca.secrets`) — never persisted in plain plugin storage and never echoed back to the UI. |
+| **Opt-In Localhost Anthropic ↔ OpenAI Bridge** | Optional zero-dependency `127.0.0.1` loopback proxy (off by default) that translates Anthropic `/v1/messages` (including SSE streaming and `tool_use`/`tool_result`) to OpenAI `/v1/chat/completions` so Claude Code runs on OpenAI-only servers like **MLX-LM** or **vLLM**. |
 | **Orca Bots & Native Chat Catalog** | Non-destructively exports all discovered local models into **Pi**, **OMP**, **OpenCode / OpenCode 2**, **Codex**, and **Hermes** without altering cloud defaults. |
 | **Health-Aware Offline Fallback** | Optional bounded pre-flight check in `agent.launch.before` that falls back to **Cloud / Default** or a **Backup Engine** with a desktop notification when a local server is down. |
-| **Scoped Harness Installer** | Detects missing CLIs across all 18 harnesses and installs them at the active scope (**Global**, **This repo**, or **This worktree**). Isolated repo/worktree installs live under `~/.orca-switchboard/tools/` and are prepended to `PATH` automatically on launch without dirtying Git. |
-| **Safe Config File Sync** | One-click **Sync File** writes local routes into each harness's hidden config file for external terminals or IDE extensions (like Cline) — automatically saving a `.switchboard.bak` backup with one-click **Restore**. |
-| **Smart Local Discovery** | Auto-probes localhost engines, fingerprints shared ports (distinguishing **oMLX** from **vLLM / vLLM-MLX** on `:8000`), and reads `~/.omlx/settings.json` locally so auth-protected oMLX servers work out of the box. |
-| **Per-Provider Model Discovery** | Click **Discover** on any engine to fetch live models, context windows (`16K` to `1M`), and loaded status — with disk-directory fallback when oMLX is stopped. |
-| **Favourites & Decluttered Menus** | Pin **harnesses, engines, and models** (`☆`) to the top of every list and dropdown, and collapse or hide unused items (`−`). |
-| **Official Brand Icons** | Theme-aware light & dark official brand logos across harnesses, inference engines, and model families. |
-| **In-Panel Guide (`ⓘ`)** | Click the `ⓘ` icon in the top-right header anytime to view the built-in features overview and port reference right inside Orca. |
+| **Pinned Scoped Harness Installer** | Detects missing CLIs across all 18 harnesses. Shows copyable official commands for global or script-only harnesses (never executes `curl \| bash` or global installs), and offers explicitly confirmed, version-pinned installs isolated under `~/.orca-switchboard/tools/` for **This repo** and **This worktree** with clean uninstall. |
+| **Opt-In Safe Config File Sync** | Hidden agent config files are never written implicitly during launch unless you enable `autoSyncConfigFiles`. One-click **Sync File** writes local routes with automatic `.switchboard.bak` backups and one-click **Restore**. |
+| **Smart Local Discovery & Clean UI** | Auto-probes localhost engines, fingerprints `:8000` (`oMLX` vs `vLLM`), reads `~/.omlx/settings.json` locally without storing secrets, supports `☆` favourites, `−` hide controls, official brand logos, and an in-panel guide (`ⓘ`). |
 
 ---
 
@@ -97,14 +97,24 @@ Works with **18 Orca-supported CLI & Bot harnesses** — automatically floating 
 - `Harness Switchboard: Publish Local Models to Orca Bots & Native Chat` — Export all discovered local models into Bot/Chat harness registries without changing cloud defaults
 - `Harness Switchboard: Sync Active Harnesses to Config Files` — Write active global local routes to disk (with `.switchboard.bak` backups)
 - `Harness Switchboard: Switch All Harnesses to Cloud / Default` — Clear all global local overrides
+- `Harness Switchboard: Apply Saved Preset 1` / `2` / `3` — One-click apply for your first three saved presets
 
 ### Plugin Settings (`Settings → Plugins → Harness Switchboard`)
 - **Engine Probe Timeout (ms)** — Timeout per localhost server probe (default `1500ms`)
 - **Default Context Window** — Default context limit for new local routes (default `65536`)
-- **Auto-sync hidden config files on change** — Automatically mirror global route edits to hidden config files (default `false`)
+- **Auto-sync hidden config files on change** — Automatically mirror global route edits (and Pi/OMP launches) to hidden config files (default `false` — strictly opt-in)
 - **Offline Engine Fallback** — `strict` (default), `cloud`, or `backup-engine` pre-flight fallback in `agent.launch.before`
 - **Offline Pre-flight Check Timeout (ms)** — Fast reachability timeout before agent launch (default `450ms`)
 - **Backup Fallback Engine ID / Model ID** — Secondary engine & optional model when using `backup-engine` fallback
+
+---
+
+## Security & Permissions
+
+- **`secrets:own` (OS Keyring)**: Engine API keys are stored encrypted via `orca.secrets`, automatically migrating any legacy plaintext keys from `v0.1`/`v0.2` and stripping them from `orca.storage` and panel snapshots.
+- **No remote shell scripts or global installs**: The plugin never runs `curl | bash`, `npm install -g`, or `pip install --user`. Scoped installs require explicit two-step confirmation with a pinned package version and write only inside `~/.orca-switchboard/tools/{repos,workspaces}/`.
+- **Loopback-only opt-in bridge**: The Anthropic ↔ OpenAI compatibility bridge is disabled by default, binds strictly to `127.0.0.1` on an ephemeral port, and stops automatically when disabled or when the plugin unloads.
+- **Opt-in config file sync**: `agent.launch.before` never modifies `~/.claude/settings.json`, `~/.pi/agent/models.json`, `~/.omp/agent/models.json`, or other hidden agent files unless `autoSyncConfigFiles` is explicitly enabled or you click **Sync File** / **Publish to Bots & Chat**.
 
 ---
 
