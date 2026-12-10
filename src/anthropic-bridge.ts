@@ -1,7 +1,9 @@
 // Opt-in localhost-only (127.0.0.1) Anthropic Messages <-> OpenAI Chat Completions bridge.
 // Disabled by default (zero open sockets until explicitly enabled by the user).
-// Translates text, system prompts, tool_use / tool_result blocks, and streaming SSE,
-// with optional request-level failover to a backup OpenAI-compatible engine.
+// Authenticates every /messages request with a per-start random bearer token (timing-safe),
+// rejects cross-origin requests, caps incoming body size, and translates text, system prompts,
+// tool_use / tool_result blocks, and streaming SSE with optional request-level failover.
+import * as crypto from 'node:crypto'
 import * as http from 'node:http'
 import { EMPTY_BRIDGE_STATUS, openAiBaseUrl, type BridgeStatus, type EngineConfig } from './types'
 
@@ -245,35 +247,114 @@ export function convertOpenAiResponseToAnthropic(
   }
 }
 
+export const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413
+  constructor(maxBytes: number) {
+    super(`Request body exceeds maximum allowed size of ${maxBytes} bytes`)
+    this.name = 'PayloadTooLargeError'
+  }
+}
+
 function writeSseEvent(res: http.ServerResponse, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
-async function readRequestBody(req: http.IncomingMessage): Promise<string> {
+async function readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  const rawContentLength = req.headers['content-length']
+  const contentLengthStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength
+  if (contentLengthStr) {
+    const parsedLength = Number.parseInt(contentLengthStr, 10)
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      req.resume?.()
+      throw new PayloadTooLargeError(maxBytes)
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
+    let totalBytes = 0
+    let exceeded = false
+
     req.on('data', (chunk) => {
-      chunks.push(
-        Buffer.isBuffer(chunk)
-          ? chunk
-          : typeof chunk === 'string'
-            ? Buffer.from(chunk, 'utf8')
-            : Buffer.from(chunk)
-      )
+      if (exceeded) return
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : Buffer.from(chunk)
+      totalBytes += buf.byteLength
+      if (totalBytes > maxBytes) {
+        exceeded = true
+        chunks.length = 0
+        req.resume?.()
+        reject(new PayloadTooLargeError(maxBytes))
+        return
+      }
+      chunks.push(buf)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    req.on('end', () => {
+      if (exceeded) return
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    req.on('error', (err) => {
+      if (exceeded) return
+      reject(err)
+    })
   })
+}
+
+export interface AnthropicBridgeOptions {
+  maxBodyBytes?: number
 }
 
 export class AnthropicOpenAiBridge {
   private server: http.Server | null = null
   private port: number | null = null
+  private authToken: string | null = null
   private targets: BridgeUpstreamTarget[] = []
   private status: BridgeStatus = { ...EMPTY_BRIDGE_STATUS }
+  private readonly maxBodyBytes: number
+
+  constructor(options?: AnthropicBridgeOptions) {
+    this.maxBodyBytes =
+      typeof options?.maxBodyBytes === 'number' && options.maxBodyBytes > 0
+        ? Math.floor(options.maxBodyBytes)
+        : DEFAULT_MAX_BODY_BYTES
+  }
 
   getStatus(): BridgeStatus {
     return { ...this.status }
+  }
+
+  /** Returns the per-start random bearer token kept strictly in worker memory (never serialized to panels). */
+  getAuthToken(): string | null {
+    return this.authToken
+  }
+
+  private verifyRequestAuth(req: http.IncomingMessage): boolean {
+    if (!this.authToken) return false
+
+    const rawXApiKey = req.headers['x-api-key']
+    const xApiKey = (Array.isArray(rawXApiKey) ? rawXApiKey[0] : rawXApiKey)?.trim()
+
+    let candidate = xApiKey || ''
+    if (!candidate) {
+      const rawAuth = req.headers.authorization
+      const authHeader = (Array.isArray(rawAuth) ? rawAuth[0] : rawAuth)?.trim() ?? ''
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i)
+      if (bearerMatch) {
+        candidate = bearerMatch[1].trim()
+      }
+    }
+
+    if (!candidate) return false
+
+    const expectedBuf = Buffer.from(this.authToken, 'utf8')
+    const providedBuf = Buffer.from(candidate, 'utf8')
+    if (expectedBuf.byteLength !== providedBuf.byteLength) return false
+    return crypto.timingSafeEqual(expectedBuf, providedBuf)
   }
 
   async start(targets: BridgeUpstreamTarget[]): Promise<BridgeStatus> {
@@ -296,6 +377,7 @@ export class AnthropicOpenAiBridge {
       return this.getStatus()
     }
 
+    const token = crypto.randomBytes(32).toString('hex')
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res)
     })
@@ -313,6 +395,7 @@ export class AnthropicOpenAiBridge {
 
     this.server = server
     this.port = addr.port
+    this.authToken = token
     this.status = {
       enabled: true,
       running: true,
@@ -330,6 +413,7 @@ export class AnthropicOpenAiBridge {
     const srv = this.server
     this.server = null
     this.port = null
+    this.authToken = null
     this.targets = []
     if (srv) {
       await new Promise<void>((resolve) => {
@@ -356,10 +440,37 @@ export class AnthropicOpenAiBridge {
         return
       }
 
+      // Reject cross-origin browser requests (e.g. text/plain CORS POST probes).
+      if (req.headers.origin !== undefined) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'permission_error', message: 'Cross-origin requests are not allowed' }
+          })
+        )
+        return
+      }
+
+      // Require the per-start random bearer token on every /messages request.
+      if (!this.verifyRequestAuth(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'authentication_error',
+              message: 'Missing or invalid bridge authentication token'
+            }
+          })
+        )
+        return
+      }
+
       const started = Date.now()
       let parsed: AnthropicRequest
       try {
-        const raw = await readRequestBody(req)
+        const raw = await readRequestBody(req, this.maxBodyBytes)
         const candidate = JSON.parse(raw) as unknown
         if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
           throw new Error('Request body must be a JSON object')
@@ -375,6 +486,16 @@ export class AnthropicOpenAiBridge {
         }
         parsed = candidate as AnthropicRequest
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              type: 'error',
+              error: { type: 'request_too_large', message: err.message }
+            })
+          )
+          return
+        }
         const message =
           err instanceof SyntaxError
             ? 'Invalid JSON body'
@@ -393,6 +514,7 @@ export class AnthropicOpenAiBridge {
       let lastErr = 'No upstream targets available'
 
       // Request-level failover across primary and optional backup OpenAI-compatible targets.
+      // Never forward the internal bridge auth token to upstream servers — only attach configured upstream keys.
       for (const target of this.targets) {
         const endpoint = `${openAiBaseUrl(target.engine.baseUrl)}/chat/completions`
         const headers: Record<string, string> = {
@@ -402,18 +524,6 @@ export class AnthropicOpenAiBridge {
         const configuredKey = target.apiKey || target.engine.apiKey
         if (configuredKey) {
           headers.Authorization = `Bearer ${configuredKey}`
-        } else {
-          const rawXApiKey = req.headers['x-api-key']
-          const clientKey = Array.isArray(rawXApiKey) ? rawXApiKey[0]?.trim() : rawXApiKey?.trim()
-          if (clientKey) {
-            headers.Authorization = `Bearer ${clientKey}`
-          } else {
-            const rawAuth = req.headers.authorization
-            const clientAuth = Array.isArray(rawAuth) ? rawAuth[0]?.trim() : rawAuth?.trim()
-            if (clientAuth) {
-              headers.Authorization = clientAuth
-            }
-          }
         }
 
         const bodyForTarget = target.model ? { ...openAiBody, model: target.model } : openAiBody

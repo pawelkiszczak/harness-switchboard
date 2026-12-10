@@ -3406,7 +3406,7 @@ function OverviewPage({ snap }: { snap: PluginSnapshot | null }) {
         <Stack gap="sm">
           <Row justify="between" align="center" wrap gap="xs">
             <Heading level={3}>Harness Switchboard</Heading>
-            <Badge tone="accent">v0.3.0</Badge>
+            <Badge tone="accent">v0.3.1</Badge>
           </Row>
           <Text size="xs" muted>
             Route any local inference engine into 18 coding agent harnesses, Orca Bots, and Native

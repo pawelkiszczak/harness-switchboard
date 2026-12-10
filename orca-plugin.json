@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "harness-switchboard",
   "name": "Harness Switchboard",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Route local inference engines (oMLX, Ollama, LM Studio, llama.cpp, vLLM, MLX) into 18 coding agent harnesses (including Freehand), Orca Bots, and Native Chat from Orca's right sidebar.",
   "author": {
     "name": "pawelkiszczak",

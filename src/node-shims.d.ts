@@ -58,6 +58,8 @@ declare module 'node:http' {
     method?: string
     url?: string
     headers: Record<string, string | string[] | undefined>
+    resume?(): void
+    destroy?(error?: Error): void
     on(event: 'data', listener: (chunk: Uint8Array | string) => void): this
     on(event: 'end', listener: () => void): this
     on(event: 'error', listener: (err: Error) => void): this
@@ -81,6 +83,11 @@ declare module 'node:http' {
   export function createServer(
     requestListener: (req: IncomingMessage, res: ServerResponse) => void
   ): Server
+}
+
+declare module 'node:crypto' {
+  export function randomBytes(size: number): Buffer
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean
 }
 
 interface Buffer extends Uint8Array {

@@ -5,11 +5,11 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
-import { convertAnthropicRequestToOpenAi } from './anthropic-bridge'
+import { AnthropicOpenAiBridge, convertAnthropicRequestToOpenAi } from './anthropic-bridge'
 import { restoreHarnessConfigFile } from './config-files'
 import type { FetchLike } from './engines'
 import * as main from './worker'
-import { setWorkerDepsForTest } from './worker'
+import { getActiveBridgeAuthTokenForTest, setWorkerDepsForTest } from './worker'
 
 let tempHome: string | undefined
 
@@ -1802,11 +1802,18 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     assert.equal(enabled.bridge.running, true)
     assert.ok(enabled.bridge.url?.startsWith('http://127.0.0.1:'))
     const bridgeUrl = enabled.bridge.url!
+    const bridgeToken = getActiveBridgeAuthTokenForTest()
+    assert.ok(bridgeToken && bridgeToken.length === 64)
+    // Bridge auth token must never be serialized into snapshots or /health
+    assert.equal(JSON.stringify(enabled).includes(bridgeToken), false)
+    const healthResp = await fetch(`${bridgeUrl}/health`)
+    assert.equal(healthResp.status, 200)
+    assert.equal((await healthResp.text()).includes(bridgeToken), false)
 
-    // 1. Non-streaming text + system prompt
+    // 1. Non-streaming text + system prompt (authenticated via x-api-key)
     const textResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 64,
@@ -1827,7 +1834,7 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     // 2. Tool-use round-trip
     const toolResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 64,
@@ -1854,7 +1861,7 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     // 3. Streaming SSE (text_delta + input_json_delta)
     const sseResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 64,
@@ -1874,7 +1881,7 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     failPrimaryNext = true
     const failoverResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 64,
@@ -1887,7 +1894,7 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     }
     assert.equal(failoverJson.content[0]?.text, 'FromBackup')
 
-    // 5. Claude Code routed to OpenAI-only mlxlm automatically receives bridge URL
+    // 5. Claude Code routed to OpenAI-only mlxlm automatically receives bridge URL and bridge bearer token
     await worker.request('fallback.set', { mode: 'strict' })
     await worker.request('routes.set', {
       harnessId: 'claude',
@@ -1909,6 +1916,8 @@ test('runs opt-in localhost Anthropic <-> OpenAI bridge (text, tool_use, SSE str
     assert.equal(launch.kind, 'continue')
     if (launch.kind === 'continue') {
       assert.equal(launch.event.env.ANTHROPIC_BASE_URL, bridgeUrl)
+      assert.equal(launch.event.env.ANTHROPIC_AUTH_TOKEN, bridgeToken)
+      assert.equal(launch.event.env.ANTHROPIC_API_KEY, bridgeToken)
     }
 
     assert.deepEqual(worker.refusals, [])
@@ -2643,7 +2652,13 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
     })
     const started = await worker.request('bridge.configure', { enabled: true, engineId: 'mlxlm' })
     const bridgeUrl = started.bridge.url!
+    const bridgeToken = getActiveBridgeAuthTokenForTest()!
     assert.ok(bridgeUrl)
+    assert.ok(bridgeToken)
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${bridgeToken}`
+    }
 
     // 3. Claude routed to DIFFERENT engine (ollama) must NOT get bridgeUrl
     await worker.request('routes.set', {
@@ -2671,7 +2686,7 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
     // 4. Streaming SSE: usage tokens, single content_block_stop per index, and trailing un-newlined chunk flush
     const sseResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 64,
@@ -2692,7 +2707,7 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
     failPrimary = true
     const failoverResp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         model: 'dead-primary-model',
         max_tokens: 64,
@@ -2706,7 +2721,7 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
     await worker.request('engines.setSecret', { engineId: 'mlxlm', apiKey: 'bridge-secret-1' })
     await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 16,
@@ -2723,7 +2738,7 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
     failPrimary = true
     await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         model: 'dead-primary-model',
         max_tokens: 16,
@@ -2753,7 +2768,7 @@ test('bridge handles SSE usage/block-stop/un-newlined flush, request edge cases,
   }
 })
 
-test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 chunks, forwards x-api-key when unconfigured, and respects strict mode failover guard', async () => {
+test('bridge enforces bearer auth (401), blocks cross-origin requests (403), caps body size (413), validates payloads, decodes split UTF-8, and isolates upstream keys', async () => {
   const home = await makeTempHome()
   let failPrimary = false
   let lastPrimaryAuth: string | undefined
@@ -2850,13 +2865,44 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
 
     const started = await worker.request('bridge.configure', { enabled: true, engineId: 'mlxlm' })
     const bridgeUrl = started.bridge.url!
+    const bridgeToken = getActiveBridgeAuthTokenForTest()!
     assert.ok(bridgeUrl)
+    assert.ok(bridgeToken && bridgeToken.length === 64)
+
+    // 0a. Unauthenticated and wrong-token requests are rejected with 401 before touching upstream
+    for (const badHeaders of [
+      { 'Content-Type': 'application/json' },
+      { 'Content-Type': 'application/json', 'x-api-key': 'wrong-token' },
+      { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-token' }
+    ] as Array<Record<string, string>>) {
+      const unauthResp = await fetch(`${bridgeUrl}/v1/messages`, {
+        method: 'POST',
+        headers: badHeaders,
+        body: JSON.stringify({ model: 'mlx-qwen', messages: [{ role: 'user', content: 'hi' }] })
+      })
+      assert.equal(unauthResp.status, 401)
+      const unauthJson = (await unauthResp.json()) as { type: string; error: { type: string } }
+      assert.equal(unauthJson.type, 'error')
+      assert.equal(unauthJson.error.type, 'authentication_error')
+    }
+
+    // 0b. Cross-origin browser requests (even with valid token) are rejected with 403
+    const corsResp = await fetch(`${bridgeUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+        Origin: 'https://evil.example',
+        'x-api-key': bridgeToken
+      },
+      body: JSON.stringify({ model: 'mlx-qwen', messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(corsResp.status, 403)
 
     // 1. Malformed/non-object JSON & invalid messages return HTTP 400 invalid_request_error cleanly
     for (const badBody of ['null', '{"messages": 123}', '{"messages": [null]}']) {
       const badResp = await fetch(`${bridgeUrl}/v1/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
         body: badBody
       })
       assert.equal(badResp.status, 400)
@@ -2903,29 +2949,16 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
     })
     const utf8Resp = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: splitStream,
       duplex: 'half'
     } as RequestInit)
     assert.equal(utf8Resp.status, 200)
     assert.equal(lastPrimaryUserContent, utf8Text)
+    // Internal bridge bearer token must never be forwarded to upstream when engine has no configured key
+    assert.equal(lastPrimaryAuth, undefined)
 
-    // 3. Incoming x-api-key forwards as Bearer when engine has no configured key; engine key wins when set
-    const clientKeyResp = await fetch(`${bridgeUrl}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': 'client-provided-key-123'
-      },
-      body: JSON.stringify({
-        model: 'mlx-qwen',
-        max_tokens: 16,
-        messages: [{ role: 'user', content: 'client auth' }]
-      })
-    })
-    assert.equal(clientKeyResp.status, 200)
-    assert.equal(lastPrimaryAuth, 'Bearer client-provided-key-123')
-
+    // 3. Configured upstream secret is attached by bridge; Claude Code receives bridgeToken (never raw upstream secret)
     await worker.request('engines.setSecret', {
       engineId: 'mlxlm',
       apiKey: 'engine-configured-key'
@@ -2934,7 +2967,7 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': 'client-provided-key-123'
+        Authorization: `Bearer ${bridgeToken}`
       },
       body: JSON.stringify({
         model: 'mlx-qwen',
@@ -2945,6 +2978,31 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
     assert.equal(engineKeyResp.status, 200)
     assert.equal(lastPrimaryAuth, 'Bearer engine-configured-key')
 
+    await worker.request('routes.set', {
+      harnessId: 'claude',
+      scope: 'global',
+      route: {
+        mode: 'local',
+        engineId: 'mlxlm',
+        modelId: 'mlx-qwen',
+        contextLength: 65536
+      }
+    })
+    const claudeLaunch = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude',
+      workspaceId: 'ws-1',
+      workspaceKind: 'worktree',
+      command: 'claude',
+      env: {}
+    })
+    assert.equal(claudeLaunch.kind, 'continue')
+    if (claudeLaunch.kind === 'continue') {
+      assert.equal(claudeLaunch.event.env.ANTHROPIC_BASE_URL, bridgeUrl)
+      assert.equal(claudeLaunch.event.env.ANTHROPIC_AUTH_TOKEN, bridgeToken)
+      assert.equal(claudeLaunch.event.env.ANTHROPIC_API_KEY, bridgeToken)
+      assert.notEqual(claudeLaunch.event.env.ANTHROPIC_AUTH_TOKEN, 'engine-configured-key')
+    }
+
     // 4. Failover mode guard: backup-engine fails over on 503, switching to strict disables failover (returns 502)
     await worker.request('fallback.set', {
       mode: 'backup-engine',
@@ -2954,7 +3012,7 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
     failPrimary = true
     const failoverOk = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 16,
@@ -2968,7 +3026,7 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
     failPrimary = true
     const strictFail = await fetch(`${bridgeUrl}/v1/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': bridgeToken },
       body: JSON.stringify({
         model: 'mlx-qwen',
         max_tokens: 16,
@@ -2977,6 +3035,59 @@ test('bridge validates malformed JSON/messages, decodes split multi-byte UTF-8 c
     })
     assert.equal(strictFail.status, 502)
     assert.equal(backupHitCount, 1)
+
+    // 5. Request body exceeding maxBodyBytes returns 413 request_too_large (both Content-Length and chunked stream)
+    const cappedBridge = new AnthropicOpenAiBridge({ maxBodyBytes: 256 })
+    try {
+      const cappedStatus = await cappedBridge.start([
+        {
+          engine: {
+            id: 'mlxlm',
+            name: 'MLX-LM',
+            kind: 'mlxlm',
+            baseUrl: primaryUrl,
+            apiSupport: 'openai',
+            enabled: true
+          }
+        }
+      ])
+      const cappedToken = cappedBridge.getAuthToken()!
+      const hugePayload = JSON.stringify({
+        model: 'mlx-qwen',
+        messages: [{ role: 'user', content: 'x'.repeat(512) }]
+      })
+      const tooLargeResp = await fetch(`${cappedStatus.url}/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': cappedToken },
+        body: hugePayload
+      })
+      assert.equal(tooLargeResp.status, 413)
+      const tooLargeJson = (await tooLargeResp.json()) as {
+        type: string
+        error: { type: string }
+      }
+      assert.equal(tooLargeJson.type, 'error')
+      assert.equal(tooLargeJson.error.type, 'request_too_large')
+
+      // Chunked stream (no Content-Length) exceeding maxBodyBytes also returns 413
+      const chunkBytes = new TextEncoder().encode(hugePayload)
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunkBytes.slice(0, 150))
+          controller.enqueue(chunkBytes.slice(150))
+          controller.close()
+        }
+      })
+      const chunkedTooLarge = await fetch(`${cappedStatus.url}/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': cappedToken },
+        body: chunkedStream,
+        duplex: 'half'
+      } as RequestInit)
+      assert.equal(chunkedTooLarge.status, 413)
+    } finally {
+      await cappedBridge.stop()
+    }
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

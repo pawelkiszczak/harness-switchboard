@@ -113,7 +113,7 @@ Works with **18 Orca-supported CLI & Bot harnesses** — automatically floating 
 
 - **`secrets:own` (OS Keyring)**: Engine API keys are stored encrypted via `orca.secrets`, automatically migrating any legacy plaintext keys from `v0.1`/`v0.2` and stripping them from `orca.storage` and panel snapshots.
 - **No remote shell scripts or global installs**: The plugin never runs `curl | bash`, `npm install -g`, or `pip install --user`. Scoped installs require explicit two-step confirmation with a pinned package version and write only inside `~/.orca-switchboard/tools/{repos,workspaces}/`.
-- **Loopback-only opt-in bridge**: The Anthropic ↔ OpenAI compatibility bridge is disabled by default, binds strictly to `127.0.0.1` on an ephemeral port, and stops automatically when disabled or when the plugin unloads.
+- **Loopback-only authenticated opt-in bridge**: The Anthropic ↔ OpenAI compatibility bridge is disabled by default, binds strictly to `127.0.0.1` on an ephemeral port, generates a per-start random bearer token verified with `crypto.timingSafeEqual` (injected into Claude Code without exposing raw upstream secrets), rejects cross-origin requests, caps incoming request body size (`413` above 10 MiB), and stops automatically when disabled or when the plugin unloads.
 - **Opt-in config file sync**: `agent.launch.before` never modifies `~/.claude/settings.json`, `~/.pi/agent/models.json`, `~/.omp/agent/models.json`, or other hidden agent files unless `autoSyncConfigFiles` is explicitly enabled or you click **Sync File** / **Publish to Bots & Chat**.
 
 ---

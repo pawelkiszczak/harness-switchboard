@@ -84,6 +84,10 @@ export function setWorkerDepsForTest(deps: WorkerDeps | null): void {
   testDeps = deps
 }
 
+export function getActiveBridgeAuthTokenForTest(): string | null {
+  return activeBridge?.getAuthToken() ?? null
+}
+
 function getHomeDir(): string {
   return testDeps?.homeDir ?? os.homedir()
 }
@@ -1046,18 +1050,22 @@ export default function activate(orca: OrcaWorkerApi): { dispose(): void } {
       }
     }
 
-    // If opt-in localhost Anthropic<->OpenAI bridge is running for this engine, route Claude Code through it.
+    // If opt-in localhost Anthropic<->OpenAI bridge is running for this engine, route Claude Code through it
+    // using the bridge's per-start random bearer token (so Claude Code never needs the raw upstream API key).
     const bridgeStatus = bridge.getStatus()
+    const bridgeToken = bridge.getAuthToken()
     if (
       canonicalId === 'claude' &&
       bridgeStatus.running &&
       bridgeStatus.url &&
+      bridgeToken &&
       bridgeStatus.targetEngineId === engine.id
     ) {
       engine = {
         ...engine,
         baseUrl: bridgeStatus.url,
-        apiSupport: 'anthropic'
+        apiSupport: 'anthropic',
+        apiKey: bridgeToken
       }
     }
 
